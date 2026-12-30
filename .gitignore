@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.env
+*.log
+*.tmp.ts
+.vercel/
+.env*
+!.env.example
+*.db
+*.db-*

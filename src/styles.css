@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/bricolage-grotesque";
+@import "@fontsource-variable/jetbrains-mono";
+
+/* Dark only: the map needs white outlines and pastel fills to stand out. */
+@theme {
+  --font-sans: "Geist Variable", system-ui, sans-serif;
+  --font-display: "Bricolage Grotesque Variable", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+
+  --color-bed: #111614;
+  --color-soil: #19201d;
+  --color-stone: #232c28;
+  --color-line: #334039;
+  --color-ink: #eaf0ec;
+  --color-dim: #a3b1aa;
+  --color-leaf: #bfe3a6;
+  --color-leaf-deep: #16200f;
+  --color-good: #a9dfb4;
+  --color-bad: #f5b3a8;
+  --color-warn: #ecd99a;
+  --color-pointer: #ff3b30;
+
+  /* Corners: controls 10px, panels 16px, bubbles round. */
+  --radius-ctl: 10px;
+  --radius-panel: 16px;
+
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: linear(0, 0.35 12%, 0.82 24%, 1.08 36%, 1.1 44%, 1.03 58%, 0.99 72%, 1);
+}
+
+@layer base {
+  html { background: var(--color-bed); color: var(--color-ink); font-family: var(--font-sans); scrollbar-color: var(--color-line) transparent; }
+  body { min-height: 100dvh; -webkit-font-smoothing: antialiased; }
+  h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; letter-spacing: -0.015em; }
+  p { text-wrap: pretty; }
+  button, [role="button"], select, summary { cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--color-leaf); outline-offset: 2px; }
+  ::selection { background: var(--color-leaf); color: var(--color-leaf-deep); }
+}
+
+@layer components {
+  .btn { @apply inline-flex min-h-11 items-center justify-center gap-2 whitespace-nowrap rounded-ctl px-4 text-[15px] font-medium disabled:opacity-45; }
+  .btn-main { @apply bg-leaf text-leaf-deep hover:bg-[#d0edbb]; }
+  .btn-soft { @apply bg-stone text-ink hover:bg-line; }
+  .btn-ghost { @apply text-dim hover:bg-stone hover:text-ink; }
+  .icon-btn { @apply grid size-11 shrink-0 place-items-center rounded-ctl text-dim hover:bg-stone hover:text-ink disabled:opacity-40; }
+  .field { @apply w-full rounded-ctl border border-line bg-bed px-3.5 py-2.5 text-base text-ink placeholder:text-[#84938b] focus:border-leaf focus:outline-none; }
+  .panel { @apply rounded-panel bg-soil; }
+}
+
+/* Things you press sink at once and spring back when you let go. */
+.btn, .icon-btn, .press { transition: transform 420ms var(--ease-spring), background-color 150ms, color 150ms, border-color 150ms; }
+.btn:active:not(:disabled), .icon-btn:active:not(:disabled) { transform: scale(0.93); transition-duration: 60ms; }
+.press:active:not(:disabled, :has(button:active)) { transform: scale(0.975); transition-duration: 60ms; }
+
+/* Map bubbles sprout level by level, swell under the pointer and give when pressed. */
+.bud { transform-origin: 0 0; animation: sprout 620ms var(--ease-spring) var(--wait, 0ms) backwards; }
+@keyframes sprout { from { transform: scale(0); opacity: 0; } }
+.bubble { transform-origin: 0 0; transition: transform 420ms var(--ease-spring); }
+[role="button"]:hover > .bud > .bubble { transform: scale(1.1); }
+[role="button"]:active > .bud > .bubble { transform: scale(0.92); transition-duration: 60ms; }
+
+@keyframes grow { 0%, 100% { transform: scale(0.35); } 50% { transform: scale(1); } }
+.growing { animation: grow 1.8s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
