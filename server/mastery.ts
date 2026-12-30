@@ -1,5 +1,5 @@
 import type { Level, ProjectType } from "../shared/types.ts";
-import { all, id, now, one, run, type TopicRow } from "./db.ts";
+import { all, id, many, now, one, run, type TopicRow } from "./db.ts";
 
 type Belief = { a: number; b: number; n: number };
 const FADE = 0.92;
@@ -20,8 +20,8 @@ export function learnFrom(t: Belief, score: number, weight: number): Belief {
 
 export type Scored = TopicRow & { mastery: number; evidence: number };
 
-export function scoredTopics(projectId: string): Scored[] {
-  const rows = all<TopicRow>("SELECT * FROM topics WHERE project_id=? ORDER BY pos", projectId);
+export async function scoredTopics(projectId: string): Promise<Scored[]> {
+  const rows = await all<TopicRow>("SELECT * FROM topics WHERE project_id=? ORDER BY pos", projectId);
   const under = new Map<string, TopicRow[]>();
   for (const r of rows) if (r.parent_id) under.set(r.parent_id, [...(under.get(r.parent_id) ?? []), r]);
   const done = new Map<string, { m: number; n: number }>();
@@ -47,16 +47,16 @@ export function leavesUnder(t: TopicRow, rows: TopicRow[]): TopicRow[] {
 }
 
 /** Applies one result. A result for a branch is shared with everything that grows from it. */
-export function addEvidence(projectId: string, topicId: string, kind: string, score: number, weight: number, note = "") {
-  const t = one<TopicRow>("SELECT * FROM topics WHERE id=? AND project_id=?", topicId, projectId);
+export async function addEvidence(projectId: string, topicId: string, kind: string, score: number, weight: number, note = "") {
+  const t = await one<TopicRow>("SELECT * FROM topics WHERE id=? AND project_id=?", topicId, projectId);
   if (!t) return;
-  const leaves = leavesUnder(t, all<TopicRow>("SELECT * FROM topics WHERE project_id=? ORDER BY pos", projectId));
-  for (const x of leaves) {
+  const leaves = leavesUnder(t, await all<TopicRow>("SELECT * FROM topics WHERE project_id=? ORDER BY pos", projectId));
+  await many("UPDATE topics SET a=?, b=?, n=? WHERE id=?", leaves.map((x) => {
     // The wider the branch, the less one result says about any single topic in it.
     const next = learnFrom(x, score, weight / (1 + Math.log2(leaves.length)));
-    run("UPDATE topics SET a=?, b=?, n=? WHERE id=?", next.a, next.b, next.n, x.id);
-  }
-  run("INSERT INTO evidence VALUES (?,?,?,?,?,?,?)", id(), projectId, t.id, kind, score, note.slice(0, 300), now());
+    return [next.a, next.b, next.n, x.id];
+  }));
+  await run("INSERT INTO evidence VALUES (?,?,?,?,?,?,?)", id(), projectId, t.id, kind, score, note.slice(0, 300), now());
 }
 
 export function letterFor(p: number): string {
@@ -64,7 +64,7 @@ export function letterFor(p: number): string {
   return table.find(([min]) => p >= min)?.[1] ?? "F";
 }
 
-export function levelOf(projectId: string, type: ProjectType, topics = scoredTopics(projectId)): Level {
+export async function levelOf(projectId: string, type: ProjectType, topics: Scored[]): Promise<Level> {
   const pillars = topics.filter((t) => !t.parent_id);
   const leaves = topics.filter((t) => !topics.some((k) => k.parent_id === t.id));
   const total = pillars.reduce((s, p) => s + p.weight, 0) || 1;
@@ -77,7 +77,7 @@ export function levelOf(projectId: string, type: ProjectType, topics = scoredTop
   // Someone who knows nothing still picks up about 30 percent. Full scores on
   // real or practice exams say more than the map, so recent ones get half the say.
   let grade = 30 + 0.68 * mastery;
-  const exams = all<{ percent: number }>("SELECT percent FROM scores WHERE project_id=? ORDER BY created DESC LIMIT 3", projectId);
+  const exams = await all<{ percent: number }>("SELECT percent FROM scores WHERE project_id=? ORDER BY created DESC LIMIT 3", projectId);
   if (exams.length) {
     const w = [3, 2, 1].slice(0, exams.length);
     const avg = exams.reduce((s, e, i) => s + e.percent * w[i]!, 0) / w.reduce((x, y) => x + y, 0);

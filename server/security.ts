@@ -4,6 +4,7 @@ import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { config, secureCookies } from "./config.ts";
 import { now, one, run } from "./db.ts";
+import { HEADERS } from "./headers.ts";
 import type { User } from "../shared/types.ts";
 
 export class HttpError extends Error {
@@ -39,18 +40,18 @@ const COOKIE = secureCookies ? "__Host-bonsai" : "bonsai";
 const DAYS = 30;
 const hashToken = (t: string) => createHash("sha256").update(t).digest("hex");
 
-export function startSession(c: Context, userId: string) {
+export async function startSession(c: Context, userId: string) {
   const token = randomBytes(32).toString("base64url");
-  run("DELETE FROM sessions WHERE expires < ?", now());
-  run("INSERT INTO sessions VALUES (?,?,?)", hashToken(token), userId, now() + DAYS * 864e5);
+  await run("DELETE FROM sessions WHERE expires < ?", now());
+  await run("INSERT INTO sessions VALUES (?,?,?)", hashToken(token), userId, now() + DAYS * 864e5);
   setCookie(c, COOKIE, token, { httpOnly: true, sameSite: "Strict", path: "/", secure: secureCookies, maxAge: DAYS * 86400 });
 }
-export function endSession(c: Context) {
+export async function endSession(c: Context) {
   const t = getCookie(c, COOKIE);
-  if (t) run("DELETE FROM sessions WHERE token_hash=?", hashToken(t));
+  if (t) await run("DELETE FROM sessions WHERE token_hash=?", hashToken(t));
   deleteCookie(c, COOKIE, { path: "/", secure: secureCookies });
 }
-export function currentUser(c: Context): User | undefined {
+export async function currentUser(c: Context): Promise<User | undefined> {
   const t = getCookie(c, COOKIE);
   if (!t) return;
   return one<User>(
@@ -73,30 +74,21 @@ export const guardOrigin: MiddlewareHandler = async (c, next) => {
   await next();
 };
 
-const buckets = new Map<string, { n: number; reset: number }>();
-setInterval(() => {
-  for (const [k, b] of buckets) if (b.reset < now()) buckets.delete(k);
-}, 60_000).unref();
-
-export function limit(key: string, max: number, windowMs: number, message = "Too many tries. Wait a little and try again.") {
-  const b = buckets.get(key);
-  if (!b || b.reset < now()) return void buckets.set(key, { n: 1, reset: now() + windowMs });
-  if (++b.n > max) throw new HttpError(429, message);
+/** Counted in the database, so the limits hold however many copies of the server are running. */
+export async function limit(key: string, max: number, windowMs: number, message = "Too many tries. Wait a little and try again.") {
+  const t = now();
+  if (Math.random() < 0.02) await run("DELETE FROM limits WHERE reset<?", t);
+  const r = await one<{ n: number }>(
+    "INSERT INTO limits VALUES (?,1,?) ON CONFLICT(key) DO UPDATE SET n=CASE WHEN reset<? THEN 1 ELSE n+1 END, reset=CASE WHEN reset<? THEN excluded.reset ELSE reset END RETURNING n",
+    createHash("sha256").update(key).digest("hex"), t + windowMs, t, t,
+  );
+  if (r!.n > max) throw new HttpError(429, message);
 }
-export const clientIp = (c: Context) => getConnInfo(c).remote.address ?? "unknown";
+// Vercel sets this header itself, so a visitor cannot fake it. Anywhere else it is not trusted.
+export const clientIp = (c: Context) => (config.onVercel ? c.req.header("x-real-ip") : getConnInfo(c).remote.address) ?? "unknown";
 
 export const headers: MiddlewareHandler = async (c, next) => {
   await next();
-  const h = c.res.headers;
-  h.set(
-    "Content-Security-Policy",
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-  );
-  h.set("X-Content-Type-Options", "nosniff");
-  h.set("X-Frame-Options", "DENY");
-  h.set("Referrer-Policy", "no-referrer");
-  h.set("Cross-Origin-Opener-Policy", "same-origin");
-  h.set("Cross-Origin-Resource-Policy", "same-origin");
-  h.set("Permissions-Policy", "camera=(), geolocation=(), payment=(), microphone=(self)");
-  if (secureCookies) h.set("Strict-Transport-Security", "max-age=31536000");
+  for (const [k, v] of Object.entries(HEADERS)) c.res.headers.set(k, v);
+  if (secureCookies) c.res.headers.set("Strict-Transport-Security", "max-age=31536000");
 };

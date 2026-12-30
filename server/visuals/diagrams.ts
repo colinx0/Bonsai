@@ -5,7 +5,7 @@
  */
 import { z } from "zod";
 import { askJson, type Part } from "../ai/provider.ts";
-import { id, run } from "../db.ts";
+import { saveMedia } from "../db.ts";
 import { safeFetch } from "../net.ts";
 import { humanize } from "../text.ts";
 import type { Visual } from "../../shared/types.ts";
@@ -46,9 +46,8 @@ export async function loadImage(url: string) {
   return r;
 }
 
-export function storeDiagram(projectId: string, key: string, title: string, hit: Hit, img: { mime: string; body: Buffer }, parts: { name: string; x: number; y: number }[]): Visual {
-  const mediaId = id();
-  run("INSERT INTO media VALUES (?,?,?,?)", mediaId, projectId, img.mime, img.body);
+export async function storeDiagram(projectId: string, key: string, title: string, hit: Hit, img: { mime: string; body: Buffer }, parts: { name: string; x: number; y: number }[]): Promise<Visual> {
+  const mediaId = await saveMedia(projectId, img.mime, img.body);
   return { id: key, type: "diagram", title, mediaId, width: hit.width, height: hit.height, parts, credit: { author: hit.author, license: hit.license, url: hit.page } };
 }
 

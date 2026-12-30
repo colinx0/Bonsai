@@ -1,14 +1,23 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { createClient, type InStatement, type ResultSet, type Transaction } from "@libsql/client/web";
 import { config } from "./config.ts";
 
-export const db = new DatabaseSync(process.env.BONSAI_DB ?? join(config.dataDir, "bonsai.db"));
-db.exec(`
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 4000;
-PRAGMA trusted_schema = OFF;
+/**
+ * Two homes for the same data. On your computer it is one SQLite file. On a host
+ * without a lasting disk, such as Vercel, it is a hosted SQLite database.
+ */
+type P = string | number | null | Uint8Array;
+type Done = { rows: unknown[]; changes: number };
+type Store = {
+  query: (sql: string, p: P[]) => Promise<Done>;
+  many: (sql: string, sets: P[][]) => Promise<void>;
+  tx: <T>(fn: () => Promise<T>) => Promise<T>;
+  close: () => void;
+};
+
+const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, pass_hash TEXT NOT NULL, created INTEGER NOT NULL
 );
@@ -61,37 +70,136 @@ CREATE TABLE IF NOT EXISTS media (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   mime TEXT NOT NULL, bytes BLOB NOT NULL
 );
-`);
+CREATE TABLE IF NOT EXISTS media_parts (
+  media_id TEXT NOT NULL REFERENCES media(id) ON DELETE CASCADE, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (media_id, n)
+);
+CREATE TABLE IF NOT EXISTS uploads (
+  id TEXT NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, n INTEGER NOT NULL,
+  bytes BLOB NOT NULL, created INTEGER NOT NULL, PRIMARY KEY (id, user_id, n)
+);
+CREATE TABLE IF NOT EXISTS limits (key TEXT PRIMARY KEY, n INTEGER NOT NULL, reset INTEGER NOT NULL);
+`;
 
-// Work in flight dies with the process, so say so instead of spinning forever.
-db.exec(`UPDATE activities SET status='error', error='The app restarted while this was being made. Try again.' WHERE status='generating'`);
-db.exec(`UPDATE projects SET map_status='error', map_error='The app restarted while the map was growing. Try again.' WHERE map_status='building'`);
-db.exec(`UPDATE sources SET status='error', error='The app restarted while reading this. Remove it and add it again.' WHERE status='processing'`);
+async function hosted(url: string, authToken: string): Promise<Store> {
+  const client = createClient({ url, authToken });
+  await client.executeMultiple(SCHEMA);
+  const inside = new AsyncLocalStorage<Transaction>();
+  const read = (r: ResultSet): Done => ({
+    rows: r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i] instanceof ArrayBuffer ? new Uint8Array(row[i]) : row[i]]))),
+    changes: r.rowsAffected,
+  });
+  return {
+    query: async (sql, args) => read(await (inside.getStore() ?? client).execute({ sql, args })),
+    many: async (sql, sets) => {
+      const t = inside.getStore();
+      const list: InStatement[] = sets.map((args) => ({ sql, args }));
+      for (let i = 0; i < list.length; i += 200) await (t ? t.batch(list.slice(i, i + 200)) : client.batch(list.slice(i, i + 200), "write"));
+    },
+    tx: async (fn) => {
+      const t = await client.transaction("write");
+      try {
+        const r = await inside.run(t, fn);
+        await t.commit();
+        return r;
+      } finally {
+        t.close(); // undoes everything if commit was not reached
+      }
+    },
+    close: () => client.close(),
+  };
+}
+
+async function onDisk(): Promise<Store> {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(process.env.BONSAI_DB ?? join(config.dataDir, "bonsai.db"));
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 4000; PRAGMA trusted_schema = OFF;");
+  db.exec(SCHEMA);
+  // Work in flight dies with the process, so say so instead of spinning forever.
+  db.exec(`UPDATE activities SET status='error', error='The app restarted while this was being made. Try again.' WHERE status='generating'`);
+  db.exec(`UPDATE projects SET map_status='error', map_error='The app restarted while the map was growing. Try again.' WHERE map_status='building'`);
+  db.exec(`UPDATE sources SET status='error', error='The app restarted while reading this. Remove it and add it again.' WHERE status='processing'`);
+  const cache = new Map<string, ReturnType<typeof db.prepare>>();
+  const exec = (sql: string, p: P[]): Done => {
+    let s = cache.get(sql);
+    if (!s) cache.set(sql, (s = db.prepare(sql)));
+    if (s.columns().length) return { rows: s.all(...p), changes: 0 };
+    return { rows: [], changes: Number(s.run(...p).changes) };
+  };
+  // There is one connection, so everything else waits while a transaction is open.
+  const inside = new AsyncLocalStorage<{ open: boolean }>();
+  let open: Promise<void> | null = null;
+  // Checked in the same breath as the work itself, so nothing can slip in between.
+  const mustWait = () => open !== null && !inside.getStore()?.open;
+  return {
+    query: async (sql, p) => { while (mustWait()) await open; return exec(sql, p); },
+    many: async (sql, sets) => { while (mustWait()) await open; for (const p of sets) exec(sql, p); },
+    tx: async (fn) => {
+      while (open) await open;
+      let finish!: () => void;
+      open = new Promise<void>((r) => (finish = r));
+      const mine = { open: true };
+      try {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const r = await inside.run(mine, fn);
+          db.exec("COMMIT");
+          return r;
+        } catch (e) {
+          db.exec("ROLLBACK");
+          throw e;
+        }
+      } finally {
+        mine.open = false;
+        open = null;
+        finish();
+      }
+    },
+    close: () => db.close(),
+  };
+}
+
+const store = config.database.url ? await hosted(config.database.url, config.database.token) : await onDisk();
 
 export const id = () => randomUUID();
 export const now = () => Date.now();
+export const all = async <T>(sql: string, ...p: P[]) => (await store.query(sql, p)).rows as T[];
+export const one = async <T>(sql: string, ...p: P[]) => (await store.query(sql, p)).rows[0] as T | undefined;
+export const run = async (sql: string, ...p: P[]) => ({ changes: (await store.query(sql, p)).changes });
+/** The same statement with many sets of values, in as few round trips as possible. */
+export const many = (sql: string, sets: P[][]) => store.many(sql, sets);
+export const tx = <T>(fn: () => Promise<T>) => store.tx(fn);
+export const close = () => store.close();
 
-type P = string | number | null | Uint8Array;
-const cache = new Map<string, ReturnType<typeof db.prepare>>();
-const stmt = (sql: string) => {
-  let s = cache.get(sql);
-  if (!s) cache.set(sql, (s = db.prepare(sql)));
-  return s;
-};
-export const all = <T>(sql: string, ...p: P[]) => stmt(sql).all(...p) as T[];
-export const one = <T>(sql: string, ...p: P[]) => stmt(sql).get(...p) as T | undefined;
-export const run = (sql: string, ...p: P[]) => stmt(sql).run(...p);
+/* ---------- large files ---------- */
 
-export function tx<T>(fn: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const r = fn();
-    db.exec("COMMIT");
-    return r;
-  } catch (e) {
-    db.exec("ROLLBACK");
-    throw e;
+const PIECE = 1_000_000;
+/** Kept in pieces, because hosted databases do not take very large values. */
+export async function saveMedia(projectId: string, mime: string, bytes: Uint8Array) {
+  const mediaId = id();
+  await run("INSERT INTO media VALUES (?,?,?,?)", mediaId, projectId, mime, new Uint8Array());
+  for (let i = 0; i * PIECE < bytes.length; i++) await run("INSERT INTO media_parts VALUES (?,?,?)", mediaId, i, new Uint8Array(bytes.subarray(i * PIECE, (i + 1) * PIECE)));
+  return mediaId;
+}
+export async function* readMedia(mediaId: string, whole: Uint8Array): AsyncGenerator<Uint8Array> {
+  if (whole.length) return yield whole; // saved before files were kept in pieces
+  for (let i = 0; ; i++) {
+    const p = await one<{ bytes: Uint8Array }>("SELECT bytes FROM media_parts WHERE media_id=? AND n=?", mediaId, i);
+    if (!p) return;
+    yield p.bytes;
   }
+}
+
+/* ---------- work that got cut off ---------- */
+
+/** A host stops a request after five minutes. Anything older than that is never coming back. */
+export const LONGEST = 330_000;
+export async function clearStuck(projectId: string) {
+  const t = now() - LONGEST;
+  await Promise.all([
+    run("UPDATE activities SET status='error', error='That took too long. Try again.' WHERE project_id=? AND status='generating' AND created<?", projectId, t),
+    run("UPDATE projects SET map_status='error', map_stale=1, map_error='The map took too long to grow. Try again.' WHERE id=? AND map_status='building' AND updated<?", projectId, t),
+    run("UPDATE sources SET status='error', error='Reading this took too long. Remove it and add it again.' WHERE project_id=? AND status='processing' AND created<?", projectId, t),
+  ]);
 }
 
 export type ProjectRow = {

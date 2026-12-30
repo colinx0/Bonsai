@@ -9,12 +9,30 @@ export class ApiError extends Error {
   }
 }
 
+/** Hosts cap the size of one request, so a big file goes ahead in pieces and the form just names it. */
+const PIECE = 3_500_000;
+async function sendAhead(form: FormData) {
+  const f = form.get("file");
+  if (!(f instanceof File) || f.size <= PIECE || f.size > 18 * 1024 * 1024) return;
+  const uid = crypto.randomUUID(), pieces = Math.ceil(f.size / PIECE);
+  for (let n = 0; n < pieces; n++) {
+    const r = await fetch(`/api/uploads/${uid}/${n}`, { method: "PUT", body: f.slice(n * PIECE, (n + 1) * PIECE) });
+    if (!r.ok) throw new ApiError(r.status, (await r.json().catch(() => null))?.error ?? "The upload stopped part way. Try again.");
+  }
+  form.delete("file");
+  form.set("upload", uid);
+  form.set("pieces", String(pieces));
+  form.set("fileName", f.name);
+}
+
 export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
   const form = body instanceof FormData;
   let r: Response;
   try {
+    if (form) await sendAhead(body);
     r = await fetch(`/api${path}`, { method, headers: body && !form ? { "Content-Type": "application/json" } : undefined, body: form ? body : body ? JSON.stringify(body) : undefined });
-  } catch {
+  } catch (e) {
+    if (e instanceof ApiError) throw e;
     throw new ApiError(0, "Bonsai can't reach its server. Check that it's still running.");
   }
   const data = await r.json().catch(() => null);

@@ -277,9 +277,9 @@ export const sampleReplies: Record<SampleTask, (c: Ctx) => unknown> = {
     const needed = new Set(full.segments.map((x) => x.visual).filter(Boolean));
     return visualsOn && [...needed].every((v) => visuals.includes(v)) ? full : wantsPaths(focus) ? PATHS_AUDIO : BFS_AUDIO;
   },
-  chat: ({ text, projectId }) => {
+  chat: async ({ text, projectId }) => {
     const q = (String(text).toLowerCase().match(/[a-z]{3,}/g) ?? []).filter((w) => !/^(the|and|why|how|what|when|does|with|for|you|can|are|this|that|would|pick|over|explain|different|way|use|not|mean|work)$/.test(w));
-    const hit = q.length ? all<{ body: string }>("SELECT body FROM chunks WHERE chunks MATCH ? AND project_id=? ORDER BY rank LIMIT 1", q.map((w) => `"${w}"`).join(" OR "), projectId)[0] : undefined;
+    const hit = q.length ? (await all<{ body: string }>("SELECT body FROM chunks WHERE chunks MATCH ? AND project_id=? ORDER BY rank LIMIT 1", q.map((w) => `"${w}"`).join(" OR "), projectId))[0] : undefined;
     if (!hit) return { reply: "I couldn't find that in the sample notes. This is the sample tutor, which can only look things up. Connect a free AI key and I can answer in my own words.", confusion: null };
     const paras = hit.body.split("\n\n").map((x) => ({ x, n: q.filter((w) => x.toLowerCase().includes(w)).length })).sort((a, b) => b.n - a.n);
     return { reply: `Here's what the sample notes say:\n\n${paras[0]!.x}\n\n(This is the sample tutor. It looks things up, but it can't reason about your question until you connect a free AI key.)`, confusion: null };

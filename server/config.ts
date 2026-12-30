@@ -10,11 +10,17 @@ if (existsSync(envFile) && !process.env.BONSAI_SKIP_ENV) process.loadEnvFile(env
 const env = (k: string, d = "") => (process.env[k] ?? "").trim() || d;
 const list = (v: string) => v.split(",").map((s) => s.trim()).filter(Boolean);
 
+// Vercel keeps nothing on disk between requests, and tells the app its own addresses.
+const vercel = [env("VERCEL_PROJECT_PRODUCTION_URL"), env("VERCEL_BRANCH_URL"), env("VERCEL_URL")].filter(Boolean).map((h) => `https://${h}`);
+const here = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4870,http://127.0.0.1:4870";
+
 export const config = {
+  onVercel: !!process.env.VERCEL,
+  database: { url: env("TURSO_DATABASE_URL"), token: env("TURSO_AUTH_TOKEN") },
   port: Number(env("PORT", "4870")),
   // Only this computer can connect unless you change it.
   host: env("HOST", "127.0.0.1"),
-  origins: list(env("APP_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4870,http://127.0.0.1:4870")),
+  origins: [...new Set([...list(env("APP_ORIGINS", process.env.VERCEL ? "" : here)), ...vercel])],
   // Outside the project folder on purpose: a live database inside a synced
   // folder such as OneDrive can get corrupted.
   dataDir: env("BONSAI_DATA_DIR", join(homedir(), ".bonsai")),
@@ -32,4 +38,5 @@ export const config = {
 };
 
 export const secureCookies = config.origins.some((o) => o.startsWith("https://"));
-mkdirSync(config.dataDir, { recursive: true });
+if (config.onVercel && !config.database.url) throw new Error("Connect a Turso database to this Vercel project first.");
+if (!config.database.url) mkdirSync(config.dataDir, { recursive: true });

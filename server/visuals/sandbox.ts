@@ -1,14 +1,12 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { ROOT } from "../config.ts";
 import type { TraceStep } from "../../shared/types.ts";
 
 export type RunResult = { ok: boolean; stdout: string; steps: TraceStep[]; error: string | null };
 
-const here = dirname(fileURLToPath(import.meta.url));
-const CHILD = join(here, "sandbox-child.mjs");
-const ROOT = resolve(here, "../..");
+const CHILD = join(ROOT, "server", "visuals", "sandbox-child.mjs");
 const PYODIDE = join(ROOT, "node_modules", "pyodide");
 const TIMEOUT_MS = 30_000;
 const MAX_OUTPUT = 4_000_000;

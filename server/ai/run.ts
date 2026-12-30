@@ -14,7 +14,7 @@ export async function ask<S extends z.ZodType>(
   req: { prompt: string; parts?: Part[]; schema: S; light?: boolean },
 ): Promise<z.infer<S>> {
   if (!hasAi()) {
-    if (sample) return humanizeDeep(req.schema.parse(sampleReplies[task](ctx)));
+    if (sample) return humanizeDeep(req.schema.parse(await sampleReplies[task](ctx)));
     throw new HttpError(503, "Connect a free AI key to study your own material. The sample project works without one.");
   }
   return askJson({ system: VOICE, parts: [...(req.parts ?? []), { text: req.prompt }], schema: req.schema, light: req.light });

@@ -26,7 +26,7 @@ after(async () => {
 
 const client = (cookie = "") => async (method: string, path: string, body?: unknown, extra: Record<string, string> = {}) => {
   const form = body instanceof FormData;
-  const r = await fetch(BASE + "/api" + path, { method, headers: { Origin: BASE, Cookie: cookie, ...(body && !form ? { "Content-Type": "application/json" } : {}), ...extra }, body: form ? body : body ? JSON.stringify(body) : undefined });
+  const r = await fetch(BASE + "/api" + path, { method, headers: { Origin: BASE, Cookie: cookie, ...(body && !form ? { "Content-Type": "application/json" } : {}), ...extra }, body: form || body instanceof Blob ? body : body ? JSON.stringify(body) : undefined });
   return { status: r.status, headers: r.headers, body: (await r.json()) as any };
 };
 async function signup(email: string) {
@@ -174,4 +174,22 @@ test("the sample project goes all the way around the cycle", async () => {
   for (let i = 0; i < 20 && (p = await get()).mapStatus === "building"; i++) await new Promise((r) => setTimeout(r, 100));
   assert.equal(p.topics.reduce((n, t) => n + t.evidence, 0), sum);
   assert.doesNotMatch(JSON.stringify(p), /\u2014/);
+});
+
+test("a big file can arrive in pieces, and only its owner can use it", async () => {
+  const a = await signup("dee@example.com"), b = await signup("eve@example.com");
+  const pid = (await a("POST", "/projects", { name: "Big", type: "exam" })).body.id, other = (await b("POST", "/projects", { name: "Other", type: "exam" })).body.id;
+  const text = "Graphs have vertices and edges. ".repeat(120_000), uid = crypto.randomUUID(), size = 3_500_000;
+  const cookie = async (me: typeof a, n: number) => me("PUT", `/uploads/${uid}/${n}`, new Blob([text.slice(n * size, (n + 1) * size)]) as unknown, { "Content-Type": "application/octet-stream" });
+  assert.equal((await cookie(a, 0)).status, 200);
+  assert.equal((await cookie(a, 1)).status, 200);
+  const form = () => { const f = new FormData(); f.set("upload", uid); f.set("pieces", "2"); f.set("fileName", "notes.txt"); return f; };
+  assert.equal((await b("POST", `/projects/${other}/sources/file`, form())).status, 422);
+  assert.equal((await a("POST", `/projects/${pid}/sources/file`, form())).status, 200);
+  let s = [] as Project["sources"];
+  for (let i = 0; i < 40 && s[0]?.status !== "ready"; i++) { await new Promise((r) => setTimeout(r, 150)); s = ((await a("GET", `/projects/${pid}`)).body as Project).sources; }
+  assert.equal(s[0]!.status, "ready", s[0]!.error ?? "");
+  assert.ok(s[0]!.chars > 1_000_000);
+  assert.equal((await a("POST", `/projects/${pid}/sources/file`, form())).status, 422, "pieces are used once");
+  assert.equal((await client()("PUT", `/uploads/${uid}/0`, "x")).status, 401);
 });

@@ -5,7 +5,7 @@ import mammoth from "mammoth";
 import { extractText, getDocumentProxy } from "unpdf";
 import { z } from "zod";
 import { aiStatus, askJson, type Part } from "./ai/provider.ts";
-import { all, id, now, run, tx } from "./db.ts";
+import { all, id, many, now, run, tx } from "./db.ts";
 import { safeFetch } from "./net.ts";
 import { HttpError } from "./security.ts";
 import { chunk, cleanSource, humanize } from "./text.ts";
@@ -175,41 +175,41 @@ export async function readWikipedia(pageId: number) {
 
 /* ---------- saving ---------- */
 
-export function beginSource(projectId: string, kind: Source["kind"], title: string, origin: string | null) {
+export async function beginSource(projectId: string, kind: Source["kind"], title: string, origin: string | null) {
   const sid = id();
-  run("INSERT INTO sources (id,project_id,kind,title,origin,status,created) VALUES (?,?,?,?,?,'processing',?)", sid, projectId, kind, humanize(title).slice(0, 160), origin, now());
+  await run("INSERT INTO sources (id,project_id,kind,title,origin,status,created) VALUES (?,?,?,?,?,'processing',?)", sid, projectId, kind, humanize(title).slice(0, 160), origin, now());
   return sid;
 }
 
-export function finishSource(projectId: string, sid: string, title: string, raw: string, kind?: Source["kind"]) {
+export async function finishSource(projectId: string, sid: string, title: string, raw: string, kind?: Source["kind"]) {
   const text = cleanSource(raw).slice(0, MAX_TEXT);
   if (text.length < 20) throw new HttpError(422, "There was almost no text in that source.");
-  tx(() => {
-    const r = run("UPDATE sources SET title=?, text=?, status='ready', kind=coalesce(?,kind) WHERE id=? AND project_id=?", humanize(title).slice(0, 160), text, kind ?? null, sid, projectId);
+  await tx(async () => {
+    const r = await run("UPDATE sources SET title=?, text=?, status='ready', kind=coalesce(?,kind) WHERE id=? AND project_id=?", humanize(title).slice(0, 160), text, kind ?? null, sid, projectId);
     if (!r.changes) return; // removed while it was being read
-    for (const c of chunk(text)) run("INSERT INTO chunks (body, source_id, project_id) VALUES (?,?,?)", c, sid, projectId);
-    run("UPDATE projects SET map_stale=1, updated=? WHERE id=?", now(), projectId);
+    await many("INSERT INTO chunks (body, source_id, project_id) VALUES (?,?,?)", chunk(text).map((c) => [c, sid, projectId]));
+    await run("UPDATE projects SET map_stale=1, updated=? WHERE id=?", now(), projectId);
   });
 }
 
-export function removeSource(projectId: string, sid: string) {
-  tx(() => {
-    run("DELETE FROM chunks WHERE source_id=? AND project_id=?", sid, projectId);
-    const r = run("DELETE FROM sources WHERE id=? AND project_id=?", sid, projectId);
-    if (r.changes) run("UPDATE projects SET map_stale=1, updated=? WHERE id=?", now(), projectId);
+export async function removeSource(projectId: string, sid: string) {
+  await tx(async () => {
+    await run("DELETE FROM chunks WHERE source_id=? AND project_id=?", sid, projectId);
+    const r = await run("DELETE FROM sources WHERE id=? AND project_id=?", sid, projectId);
+    if (r.changes) await run("UPDATE projects SET map_stale=1, updated=? WHERE id=?", now(), projectId);
   });
 }
 
 /** Picks the source text that matters for these words, within the free limit. */
-export function material(projectId: string, about: string[], budget: number): string {
-  const src = all<{ id: string; title: string; text: string }>("SELECT id,title,text FROM sources WHERE project_id=? AND status='ready' ORDER BY created", projectId);
+export async function material(projectId: string, about: string[], budget: number): Promise<string> {
+  const src = await all<{ id: string; title: string; text: string }>("SELECT id,title,text FROM sources WHERE project_id=? AND status='ready' ORDER BY created", projectId);
   const total = src.reduce((n, s) => n + s.text.length, 0);
   const safe = (s: string) => s.replace(/<\/?\s*material/gi, "[material");
   const wrap = (s: string) => `<material>\n${safe(s)}\n</material>`;
   if (total <= budget) return wrap(src.map((s) => `## ${s.title}\n${s.text}`).join("\n\n"));
   const words = [...new Set(about.join(" ").toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])].slice(0, 40);
   if (words.length) {
-    const hits = all<{ body: string; source_id: string }>("SELECT body, source_id FROM chunks WHERE chunks MATCH ? AND project_id=? ORDER BY rank LIMIT 80", words.map((w) => `"${w}"`).join(" OR "), projectId);
+    const hits = await all<{ body: string; source_id: string }>("SELECT body, source_id FROM chunks WHERE chunks MATCH ? AND project_id=? ORDER BY rank LIMIT 80", words.map((w) => `"${w}"`).join(" OR "), projectId);
     let out = "";
     for (const h of hits) if (out.length + h.body.length < budget) out += `${h.body}\n\n`;
     if (out) return wrap(out);

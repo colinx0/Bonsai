@@ -29,6 +29,15 @@ Things to know about the free Gemini tier:
 - You must be 18 or older. If you offer the app to people in the EEA, UK or Switzerland, Google requires a paid tier.
 - There are daily limits. Bonsai moves to another free model when one runs out, and tells you if they all have. Keep billing off on the key's Google project so it can't cost anything.
 
+## Put it on Vercel
+
+`vercel.json` already has the settings, and pushing to `main` deploys a new version. A Vercel project needs two things:
+
+1. **A Turso database.** In the project, open Storage and add Turso Cloud (it has a free plan). It fills in `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`. Pick a region close to `pdx1`, or set `BONSAI_REGION` to match yours.
+2. **Your Gemini key.** Add `GEMINI_API_KEY` under Environment Variables and mark it as sensitive. Everyone who signs up shares its free limits. Set `ALLOW_SIGNUPS=false` once your own account exists if you want to keep it to yourself.
+
+The hosted site has its own accounts and projects. It does not see the ones on your computer.
+
 ## How it works
 
 | Panel | What it does |

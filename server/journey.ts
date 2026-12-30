@@ -1,12 +1,13 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { ROOT } from "./config.ts";
+import { config, ROOT } from "./config.ts";
 import * as p from "./ai/prompts.ts";
 import { hasAi, materialBudget, aiStatus, type Part } from "./ai/provider.ts";
 import { ask } from "./ai/run.ts";
 import { canSpeak, record as recordVoice } from "./ai/voice.ts";
-import { all, id, now, one, run, tx, type ActivityRow, type ProjectRow } from "./db.ts";
+import { all, id, LONGEST, many, now, one, run, saveMedia, tx, type ActivityRow, type ProjectRow } from "./db.ts";
 import { material } from "./ingest.ts";
+import { later } from "./later.ts";
 import { addEvidence, scoredTopics, type Scored } from "./mastery.ts";
 import { HttpError } from "./security.ts";
 import { answersMatch } from "./text.ts";
@@ -29,18 +30,20 @@ type PracticeData = { kind: "practice"; topicId: string; topic: string; reason: 
   | { type: "bug"; task: string; code: string; fixed: string; line: number; expected: string; actual: string; explanation: string }
   | { type: "trace"; title: string; mode: "algorithm" | "code"; code: string | null; items: TraceItem[]; index: number; log: { question: string; correct: boolean; given: string; answer: string }[] }
 );
-type Data = TestData | LearnView | (GapsView & { topics: string[] }) | PracticeData;
+type SavedAudio = LessonAudio & { since?: number };
+type Saved = Omit<LearnView, "audio"> & { audio?: SavedAudio };
+type Data = TestData | Saved | (GapsView & { topics: string[] }) | PracticeData;
 
 /* ---------- helpers ---------- */
 
 const leavesOf = (ts: Scored[]) => ts.filter((t) => !ts.some((k) => k.parent_id === t.id));
 const newest = (projectId: string, phase: Phase) => one<ActivityRow>("SELECT * FROM activities WHERE project_id=? AND phase=? ORDER BY created DESC LIMIT 1", projectId, phase);
-const studentNotes = (projectId: string) => all<{ text: string }>("SELECT text FROM notes WHERE project_id=? ORDER BY created DESC LIMIT 8", projectId).map((n) => n.text);
+const studentNotes = async (projectId: string) => (await all<{ text: string }>("SELECT text FROM notes WHERE project_id=? ORDER BY created DESC LIMIT 8", projectId)).map((n) => n.text);
 const quote = (s: string) => `<student>\n${s.replace(/<\/?\s*student/gi, "[student")}\n</student>`;
 
-export function remember(projectId: string, text: string) {
-  run("INSERT INTO notes VALUES (?,?,?,?)", id(), projectId, text.slice(0, 300), now());
-  run("DELETE FROM notes WHERE project_id=? AND id NOT IN (SELECT id FROM notes WHERE project_id=? ORDER BY created DESC LIMIT 30)", projectId, projectId);
+export async function remember(projectId: string, text: string) {
+  await run("INSERT INTO notes VALUES (?,?,?,?)", id(), projectId, text.slice(0, 300), now());
+  await run("DELETE FROM notes WHERE project_id=? AND id NOT IN (SELECT id FROM notes WHERE project_id=? ORDER BY created DESC LIMIT 30)", projectId, projectId);
 }
 
 /** The topics from this one up to its pillar. */
@@ -76,74 +79,76 @@ function chooseTopics(project: ProjectRow, topics: Scored[], count: number, test
   return (wanted.length && !testing ? wanted : [...wanted, ...rest]).slice(0, count);
 }
 
-function mapped(project: ProjectRow) {
-  const topics = scoredTopics(project.id);
+async function mapped(project: ProjectRow) {
+  const topics = await scoredTopics(project.id);
   if (!topics.length) throw new HttpError(409, "Add a source and build your map first.");
   return topics;
 }
 
 /* ---------- background jobs ---------- */
 
-type Job = (stage: (s: string) => void) => Promise<Data>;
+type Job = (stage: (s: string) => Promise<void>) => Promise<Data>;
 
-function begin(project: ProjectRow, phase: Phase, topics: Scored[], job: Job, after?: (aid: string) => void): string {
-  if (one("SELECT 1 FROM activities WHERE project_id=? AND status='generating'", project.id)) throw new HttpError(409, "Something is already being made. Give it a moment.");
+async function begin(project: ProjectRow, phase: Phase, topics: Scored[], job: Job, after?: (aid: string) => Promise<void>): Promise<string> {
+  if (await one("SELECT 1 FROM activities WHERE project_id=? AND status='generating'", project.id)) throw new HttpError(409, "Something is already being made. Give it a moment.");
   const aid = id();
-  run("DELETE FROM activities WHERE project_id=? AND phase=? AND status IN ('error','ready')", project.id, phase);
-  run("INSERT INTO activities (id,project_id,phase,cycle,status,stage,topics,created) VALUES (?,?,?,?,'generating','Reading your sources',?,?)", aid, project.id, phase, project.cycle, JSON.stringify(topics.map((t) => t.name)), now());
-  const stage = (s: string) => void run("UPDATE activities SET stage=? WHERE id=?", s, aid);
-  job(stage)
-    .then((d) => {
-      run("UPDATE activities SET status='ready', data=?, stage='' WHERE id=?", JSON.stringify(d), aid);
-      after?.(aid);
-    })
-    .catch((e) => {
+  await run("DELETE FROM activities WHERE project_id=? AND phase=? AND status IN ('error','ready')", project.id, phase);
+  await run("INSERT INTO activities (id,project_id,phase,cycle,status,stage,topics,created) VALUES (?,?,?,?,'generating','Reading your sources',?,?)", aid, project.id, phase, project.cycle, JSON.stringify(topics.map((t) => t.name)), now());
+  const stage = (s: string) => run("UPDATE activities SET stage=? WHERE id=?", s, aid).then(() => {}, () => {});
+  later((async () => {
+    try {
+      const d = await job(stage);
+      await run("UPDATE activities SET status='ready', data=?, stage='' WHERE id=? AND status='generating'", JSON.stringify(d), aid);
+    } catch (e) {
       if (!(e instanceof HttpError)) console.error("[job]", e);
-      run("UPDATE activities SET status='error', error=? WHERE id=?", e instanceof HttpError ? e.message : "That did not work out. Try again.", aid);
-    });
+      return void (await run("UPDATE activities SET status='error', error=? WHERE id=?", e instanceof HttpError ? e.message : "That did not work out. Try again.", aid));
+    }
+    await after?.(aid);
+  })());
   return aid;
 }
 
 /* ---------- map ---------- */
 
-export function buildMap(project: ProjectRow) {
+export async function buildMap(project: ProjectRow) {
   if (project.map_status === "building") throw new HttpError(409, "The map is already growing.");
-  if (!one("SELECT 1 FROM sources WHERE project_id=? AND status='ready'", project.id)) throw new HttpError(409, "Add a source first.");
+  if (!(await one("SELECT 1 FROM sources WHERE project_id=? AND status='ready'", project.id))) throw new HttpError(409, "Add a source first.");
   if (!hasAi() && !project.sample) throw new HttpError(503, "Connect a free AI key to study your own material. The sample project works without one.");
-  run("UPDATE projects SET map_status='building', map_error=NULL, map_stale=0 WHERE id=?", project.id);
-  growMap(project).then(
+  await run("UPDATE projects SET map_status='building', map_error=NULL, map_stale=0, updated=? WHERE id=?", now(), project.id);
+  later(growMap(project).then(
     () => run("UPDATE projects SET map_status='idle', updated=? WHERE id=?", now(), project.id),
-    (e) => {
+    async (e) => {
       if (!(e instanceof HttpError)) console.error("[map]", e);
-      run("UPDATE projects SET map_status='error', map_stale=1, map_error=? WHERE id=?", e instanceof HttpError ? e.message : "The map could not be built. Try again.", project.id);
+      await run("UPDATE projects SET map_status='error', map_stale=1, map_error=? WHERE id=?", e instanceof HttpError ? e.message : "The map could not be built. Try again.", project.id);
     },
-  );
+  ));
 }
 
 async function growMap(project: ProjectRow) {
-  const old = scoredTopics(project.id);
+  const old = await scoredTopics(project.id);
   const r = await ask("map", !!project.sample, {}, {
     prompt: p.P.map(project.name, project.type, old.map((t) => t.name)),
-    parts: hasAi() ? [{ text: material(project.id, [], materialBudget()) }] : [],
+    parts: hasAi() ? [{ text: await material(project.id, [], materialBudget()) }] : [],
     schema: p.mapSchema,
   });
-  saveMap(project.id, r.topics, old);
+  await saveMap(project.id, r.topics, old);
 }
 
-export function saveMap(projectId: string, outline: p.Outline, old: Scored[]) {
+export async function saveMap(projectId: string, outline: p.Outline, old: Scored[]) {
   const key = (x: string) => x.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   // A topic keeps its place in the history when one with the same name still exists.
   const past = new Map(old.map((t) => [key(t.name), t]));
   const wasLeaf = new Set(leavesOf(old).map((t) => t.id));
-  tx(() => {
-    const links = all<{ id: string; topic_id: string }>("SELECT id, topic_id FROM evidence WHERE project_id=? AND topic_id IS NOT NULL", projectId);
-    run("DELETE FROM topics WHERE project_id=?", projectId);
+  await tx(async () => {
+    const links = await all<{ id: string; topic_id: string }>("SELECT id, topic_id FROM evidence WHERE project_id=? AND topic_id IS NOT NULL", projectId);
+    await run("DELETE FROM topics WHERE project_id=?", projectId);
     // Every bubble gets its own hue, and everything under a pillar stays near its color.
     const pillars = outline.filter((t) => t.level === 1).length, slice = 360 / pillars;
     const sizes: number[] = [];
     for (const t of outline) t.level === 1 ? sizes.push(1) : sizes[sizes.length - 1]!++;
     type Known = { a: number; b: number; n: number };
     const trail: { id: string; inherit: Known | null }[] = [];
+    const rows: (string | number | null)[][] = [];
     let pillar = -1, step = 0;
     outline.forEach((t, pos) => {
       if (t.level === 1) { pillar++; step = 0; }
@@ -158,23 +163,24 @@ export function saveMap(projectId: string, outline: p.Outline, old: Scored[]) {
       const own = was && wasLeaf.has(was.id) && was.n ? was : null;
       const known = own ?? up?.inherit ?? null;
       const now = branch ? null : known, tid = was?.id ?? id();
-      run("INSERT INTO topics (id,project_id,parent_id,name,summary,weight,hue,pos,a,b,n) VALUES (?,?,?,?,?,?,?,?,?,?,?)", tid, projectId, up?.id ?? null, t.name, t.summary, t.weight, hue, pos, now?.a ?? 0, now?.b ?? 0, now?.n ?? 0);
+      rows.push([tid, projectId, up?.id ?? null, t.name, t.summary, t.weight, hue, pos, now?.a ?? 0, now?.b ?? 0, now?.n ?? 0]);
       trail.push({ id: tid, inherit: own ? half(own) : up?.inherit ?? null });
     });
+    await many("INSERT INTO topics (id,project_id,parent_id,name,summary,weight,hue,pos,a,b,n) VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows);
     // Deleting the old topics unlinked their history, so link what survived.
-    for (const l of links) run("UPDATE evidence SET topic_id=? WHERE id=? AND EXISTS (SELECT 1 FROM topics WHERE id=?)", l.topic_id, l.id, l.topic_id);
+    await many("UPDATE evidence SET topic_id=? WHERE id=? AND EXISTS (SELECT 1 FROM topics WHERE id=?)", links.map((l) => [l.topic_id, l.id, l.topic_id]));
   });
 }
 
 /* ---------- test ---------- */
 
-export function startTest(project: ProjectRow, exam: boolean) {
-  const topics = mapped(project);
+export async function startTest(project: ProjectRow, exam: boolean) {
+  const topics = await mapped(project);
   const focus = exam ? topics.filter((t) => !t.parent_id) : chooseTopics(project, topics, 5, true);
   return begin(project, "test", focus, async (stage) => {
     const names = focus.map((t) => t.name);
-    const parts: Part[] = hasAi() ? [{ text: material(project.id, exam ? [] : names, materialBudget()) }] : [];
-    stage(exam ? "Writing your practice exam" : "Picking the right questions");
+    const parts: Part[] = hasAi() ? [{ text: await material(project.id, exam ? [] : names, materialBudget()) }] : [];
+    await stage(exam ? "Writing your practice exam" : "Picking the right questions");
     const sample = !!project.sample, list = p.topicList(topics);
     const r = exam
       ? { ...(await ask("exam", sample, { topics }, { prompt: p.P.exam(project.name, list), parts, schema: p.examSchema })), format: "mixed" as const, reason: "A full run at everything on your map." }
@@ -229,14 +235,14 @@ async function gradeTest(project: ProjectRow, row: ActivityRow, d: TestData, ans
   const score = results.reduce((n, r) => n + r.score, 0) / results.length;
   const weight = { flashcard: 0.7, mcq: 0.85, blank: 1, short: 1.3 };
   const kind = d.exam ? "Practice exam" : "Quick test";
-  return record(project, row, score, () => {
-    results.forEach((r, i) => addEvidence(project.id, d.qs[i]!.q.topicId, kind, r.score, weight[d.qs[i]!.q.type], r.score < 0.5 ? `Missed: ${d.qs[i]!.q.prompt}` : ""));
-    if (d.exam) run("INSERT INTO scores VALUES (?,?,?,?,?)", id(), project.id, "practice", score * 100, now());
+  return record(project, row, score, async () => {
+    for (const [i, r] of results.entries()) await addEvidence(project.id, d.qs[i]!.q.topicId, kind, r.score, weight[d.qs[i]!.q.type], r.score < 0.5 ? `Missed: ${d.qs[i]!.q.prompt}` : "");
+    if (d.exam) await run("INSERT INTO scores VALUES (?,?,?,?,?)", id(), project.id, "practice", score * 100, now());
     // The lesson that follows covers the weakest topics from this test.
     const by = new Map<string, number[]>();
     results.forEach((r, i) => by.set(d.qs[i]!.q.topicId, [...(by.get(d.qs[i]!.q.topicId) ?? []), r.score]));
     const weak = [...by].map(([t, s]) => ({ t, s: s.reduce((a, b) => a + b, 0) / s.length })).sort((a, b) => a.s - b.s);
-    run("UPDATE projects SET focus=? WHERE id=?", JSON.stringify(weak.filter((w) => w.s < 0.85).slice(0, 2).map((w) => w.t)), project.id);
+    await run("UPDATE projects SET focus=? WHERE id=?", JSON.stringify(weak.filter((w) => w.s < 0.85).slice(0, 2).map((w) => w.t)), project.id);
   }, (c) => ({
     summary: score >= 0.85 ? "You know this well. The lesson will push further." : score >= 0.5 ? "A solid base with some gaps. The lesson starts with what you missed." : "Good, now we know where to start. The lesson begins from the ground up.",
     questions: results, changes: c,
@@ -244,15 +250,15 @@ async function gradeTest(project: ProjectRow, row: ActivityRow, d: TestData, ans
 }
 
 /** Saves a result and works out which bubbles moved. */
-function record(project: ProjectRow, row: ActivityRow | null, score: number, apply: () => void, build: (c: ActivityResult["changes"]) => Omit<ActivityResult, "score">): ActivityResult {
-  return tx(() => {
-    if (row && !run("UPDATE activities SET status='done' WHERE id=? AND status='ready'", row.id).changes) throw new HttpError(409, "That was already handed in.");
-    const before = new Map(scoredTopics(project.id).map((t) => [t.id, t.mastery]));
-    apply();
-    const changes = scoredTopics(project.id).filter((t, _, ts) => t.mastery !== before.get(t.id) && !ts.some((k) => k.parent_id === t.id)).sort((a, b) => Math.abs(b.mastery - (before.get(b.id) ?? 0)) - Math.abs(a.mastery - (before.get(a.id) ?? 0))).slice(0, 8).map((t) => ({ topic: t.name, before: before.get(t.id) ?? 0, after: t.mastery, hue: t.hue }));
+function record(project: ProjectRow, row: ActivityRow | null, score: number, apply: () => Promise<void>, build: (c: ActivityResult["changes"]) => Omit<ActivityResult, "score">): Promise<ActivityResult> {
+  return tx(async () => {
+    if (row && !(await run("UPDATE activities SET status='done' WHERE id=? AND status='ready'", row.id)).changes) throw new HttpError(409, "That was already handed in.");
+    const before = new Map((await scoredTopics(project.id)).map((t) => [t.id, t.mastery]));
+    await apply();
+    const changes = (await scoredTopics(project.id)).filter((t, _, ts) => t.mastery !== before.get(t.id) && !ts.some((k) => k.parent_id === t.id)).sort((a, b) => Math.abs(b.mastery - (before.get(b.id) ?? 0)) - Math.abs(a.mastery - (before.get(a.id) ?? 0))).slice(0, 8).map((t) => ({ topic: t.name, before: before.get(t.id) ?? 0, after: t.mastery, hue: t.hue }));
     const result = { score, ...build(changes) };
-    if (row) run("UPDATE activities SET result=? WHERE id=?", JSON.stringify(result), row.id);
-    run("UPDATE projects SET updated=? WHERE id=?", now(), project.id);
+    if (row) await run("UPDATE activities SET result=? WHERE id=?", JSON.stringify(result), row.id);
+    await run("UPDATE projects SET updated=? WHERE id=?", now(), project.id);
     return result;
   });
 }
@@ -291,41 +297,36 @@ async function makeVisual(project: ProjectRow, need: p.VisualNeed, key: string):
   return null;
 }
 
-/** Lessons being recorded right now. After a restart this is empty, so nothing waits forever. */
-const recording = new Set<string>();
+const silent = (voice: VoiceId): LessonAudio => ({ status: "none", voice, mediaId: null, marks: [], seconds: 0 });
+/** The app may have been stopped half way through a recording, so nobody waits for it forever. */
+const born = config.onVercel ? 0 : now();
+const isRecording = (a: SavedAudio | undefined) => a?.status === "recording" && (a.since ?? 0) > Math.max(born - 1, now() - LONGEST);
 
 /** Records in the background, so the lesson can be read while its voice is made. */
-export function recordLesson(projectId: string, aid: string, voice: VoiceId) {
-  const read = () => {
-    const row = one<ActivityRow>("SELECT * FROM activities WHERE id=? AND project_id=? AND phase='learn' AND data IS NOT NULL", aid, projectId);
-    return row && (JSON.parse(row.data!) as LearnView);
-  };
-  const lesson = read();
-  if (!lesson) throw new HttpError(404, "That lesson does not exist.");
-  if (recording.has(aid)) throw new HttpError(409, "The voice is already being recorded.");
-  const save = (audio: LessonAudio) => {
-    const d = read();
-    if (d) run("UPDATE activities SET data=? WHERE id=?", JSON.stringify({ ...d, audio }), aid);
-  };
-  if (!canSpeak()) return save({ status: "none", voice, mediaId: null, marks: [], seconds: 0 });
+export async function recordLesson(projectId: string, aid: string, voice: VoiceId) {
+  const row = await one<ActivityRow>("SELECT * FROM activities WHERE id=? AND project_id=? AND phase='learn' AND data IS NOT NULL", aid, projectId);
+  if (!row) throw new HttpError(404, "That lesson does not exist.");
+  const lesson = JSON.parse(row.data!) as Saved;
+  if (isRecording(lesson.audio)) throw new HttpError(409, "The voice is already being recorded.");
+  const save = async (audio: SavedAudio) => (await run("UPDATE activities SET data=json_set(data, '$.audio', json(?)) WHERE id=?", JSON.stringify(audio), aid)).changes > 0;
+  if (!canSpeak()) return void (await save(silent(voice)));
   // A failed try must not cost the student the recording they already had.
-  const before: LessonAudio = lesson.audio?.status === "ready" ? lesson.audio : { status: "none", voice, mediaId: null, marks: [], seconds: 0 };
-  recording.add(aid);
-  save({ status: "recording", voice, mediaId: null, marks: [], seconds: 0 });
-  void recordVoice(lesson.segments.map((x) => x.say), voice)
-    .then((r) => {
-      if (!r || !read()) return save({ ...before, limited: true });
-      const mediaId = id();
+  const before: LessonAudio = lesson.audio?.status === "ready" ? lesson.audio : silent(voice);
+  await save({ ...silent(voice), status: "recording", since: now() });
+  later((async () => {
+    try {
+      const r = await recordVoice(lesson.segments.map((x) => x.say), voice);
+      if (!r) return void (await save({ ...before, limited: true }));
+      const old = await all<{ id: string }>("SELECT id FROM media WHERE project_id=? AND mime='audio/wav'", projectId);
+      const mediaId = await saveMedia(projectId, "audio/wav", r.wav);
+      await save({ status: "ready", voice, mediaId, marks: r.marks, seconds: r.seconds });
       // One recording per project is plenty. They are large.
-      run("DELETE FROM media WHERE project_id=? AND mime='audio/wav'", projectId);
-      run("INSERT INTO media VALUES (?,?,?,?)", mediaId, projectId, "audio/wav", r.wav);
-      save({ status: "ready", voice, mediaId, marks: r.marks, seconds: r.seconds });
-    })
-    .catch((e) => {
+      await many("DELETE FROM media WHERE id=?", old.map((m) => [m.id]));
+    } catch (e) {
       console.error("[voice]", e);
-      save({ ...before, limited: true });
-    })
-    .finally(() => recording.delete(aid));
+      await save({ ...before, limited: true });
+    }
+  })());
 }
 
 /** One chat reply, read aloud. */
@@ -338,34 +339,34 @@ export async function readReply(row: ActivityRow, index: number, voice: VoiceId)
   return r.wav;
 }
 
-export function startLearn(project: ProjectRow, visualsOn: boolean, voice: VoiceId) {
-  const topics = mapped(project);
+export async function startLearn(project: ProjectRow, visualsOn: boolean, voice: VoiceId) {
+  const topics = await mapped(project);
   const focus = chooseTopics(project, topics, 2, false);
-  const aid = begin(project, "learn", focus, async (stage) => {
+  const aid = await begin(project, "learn", focus, async (stage) => {
     const names = focus.map((t) => t.name), sample = !!project.sample;
     const list = p.topicList(topics);
-    const parts: Part[] = hasAi() ? [{ text: material(project.id, names, Math.min(60_000, materialBudget())) }] : [];
+    const parts: Part[] = hasAi() ? [{ text: await material(project.id, names, Math.min(60_000, materialBudget())) }] : [];
     const visuals: Visual[] = [], dropped: string[] = [];
     if (visualsOn) {
-      stage("Choosing visuals");
+      await stage("Choosing visuals");
       const plan = await ask("plan", sample, { focus: trailNames(focus, topics) }, { prompt: p.P.plan(names, list), parts, schema: p.planSchema });
       for (const [i, need] of plan.visuals.entries()) {
-        stage({ algorithm: "Working through the algorithm", code: "Running the code", diagram: "Finding a diagram and checking it" }[need.kind]);
+        await stage({ algorithm: "Working through the algorithm", code: "Running the code", diagram: "Finding a diagram and checking it" }[need.kind]);
         const v = await makeVisual(project, need, `v${i + 1}`).catch((e) => (console.warn("[visual]", String(e).slice(0, 300)), null));
         if (v) visuals.push(v);
         else dropped.push(need.title);
       }
     }
-    stage("Writing the lesson");
+    await stage("Writing the lesson");
     const r = await ask("lecture", sample, { focus: trailNames(focus, topics), visuals: visuals.map((v) => v.id), visualsOn: visuals.length > 0 }, {
-      prompt: p.P.lecture(names, list, studentNotes(project.id), visuals.length ? visuals.map(describe).join("\n\n") : null), parts, schema: p.lectureSchema,
+      prompt: p.P.lecture(names, list, await studentNotes(project.id), visuals.length ? visuals.map(describe).join("\n\n") : null), parts, schema: p.lectureSchema,
     });
     const segments = r.segments.map((s) => {
       const v = visuals.find((x) => x.id === s.visual);
       return { say: s.say, visual: v?.id ?? null, at: v ? Math.min(lengthOf(v) - 1, Math.max(0, s.at ?? 0)) : null };
     });
-    remember(project.id, `Had a lesson on ${names.join(" and ")}.`);
-    run("UPDATE projects SET focus=? WHERE id=?", JSON.stringify(focus.map((t) => t.id)), project.id);
+    await remember(project.id, `Had a lesson on ${names.join(" and ")}.`);
+    await run("UPDATE projects SET focus=? WHERE id=?", JSON.stringify(focus.map((t) => t.id)), project.id);
     return { kind: "lecture", title: r.title, visualsOn: visuals.length > 0, visuals, segments, dropped, starters: r.starters, audio: { status: "none", voice, mediaId: null, marks: [], seconds: 0 } } as LearnView;
   }, (made) => recordLesson(project.id, made, voice));
   return aid;
@@ -373,15 +374,15 @@ export function startLearn(project: ProjectRow, visualsOn: boolean, voice: Voice
 
 /* ---------- fill gaps ---------- */
 
-export function startGaps(project: ProjectRow): string {
-  const topics = mapped(project);
+export async function startGaps(project: ProjectRow): Promise<string> {
+  const topics = await mapped(project);
   const focus = chooseTopics(project, topics, 2, false);
-  const lesson = newest(project.id, "learn");
+  const lesson = await newest(project.id, "learn");
   const starters = lesson?.data ? ((JSON.parse(lesson.data) as { starters?: string[] }).starters ?? []) : [];
   const aid = id();
   const data: Data = { kind: "chat", messages: [], topics: focus.map((t) => t.name), starters: starters.length ? starters.slice(0, 4) : focus.map((t) => `Can you explain ${t.name} a different way?`) };
-  run("DELETE FROM activities WHERE project_id=? AND phase='gaps' AND status IN ('error','ready')", project.id);
-  run("INSERT INTO activities (id,project_id,phase,cycle,status,topics,data,created) VALUES (?,?,'gaps',?,'ready',?,?,?)", aid, project.id, project.cycle, JSON.stringify(data.topics), JSON.stringify(data), now());
+  await run("DELETE FROM activities WHERE project_id=? AND phase='gaps' AND status IN ('error','ready')", project.id);
+  await run("INSERT INTO activities (id,project_id,phase,cycle,status,topics,data,created) VALUES (?,?,'gaps',?,'ready',?,?,?)", aid, project.id, project.cycle, JSON.stringify(data.topics), JSON.stringify(data), now());
   return aid;
 }
 
@@ -389,38 +390,38 @@ export async function chat(project: ProjectRow, row: ActivityRow, text: string) 
   const d = JSON.parse(row.data!) as GapsView & { topics: string[] };
   if (row.phase !== "gaps" || row.status !== "ready") throw new HttpError(409, "This conversation is closed.");
   if (d.messages.length >= 80) throw new HttpError(409, "This conversation is getting long. Head to practice and come back next round.");
-  const topics = scoredTopics(project.id);
-  const lesson = newest(project.id, "learn");
+  const topics = await scoredTopics(project.id);
+  const lesson = await newest(project.id, "learn");
   const said = lesson?.data ? (JSON.parse(lesson.data) as LearnView).segments.map((s) => s.say).join(" ").slice(0, 7000) : "";
   const history = d.messages.slice(-10).map((m) => `${m.role === "user" ? "Student" : "You"}: ${m.text}`).join("\n");
   const r = await ask("chat", !!project.sample, { text, projectId: project.id }, {
     prompt: `${p.P.chat(d.topics, p.topicList(topics))}\n\nThe lesson they heard:\n${said}\n\nConversation so far:\n${history}\n\nTheir new message:\n${quote(text)}`,
-    parts: hasAi() ? [{ text: material(project.id, [text, ...d.topics], Math.min(24_000, materialBudget())) }] : [], schema: p.chatSchema, light: true,
+    parts: hasAi() ? [{ text: await material(project.id, [text, ...d.topics], Math.min(24_000, materialBudget())) }] : [], schema: p.chatSchema, light: true,
   });
   // Read again, in case two messages were sent close together.
-  tx(() => {
-    const fresh = JSON.parse(one<ActivityRow>("SELECT * FROM activities WHERE id=?", row.id)!.data!) as typeof d;
+  await tx(async () => {
+    const fresh = JSON.parse((await one<ActivityRow>("SELECT * FROM activities WHERE id=?", row.id))!.data!) as typeof d;
     fresh.messages.push({ role: "user", text }, { role: "tutor", text: r.reply });
-    run("UPDATE activities SET data=? WHERE id=?", JSON.stringify(fresh), row.id);
-    if (r.confusion) remember(project.id, r.confusion);
+    await run("UPDATE activities SET data=? WHERE id=?", JSON.stringify(fresh), row.id);
+    if (r.confusion) await remember(project.id, r.confusion);
   });
 }
 
 /* ---------- practice ---------- */
 
-export function startPractice(project: ProjectRow, kind: PracticeKind | null) {
-  const topics = mapped(project);
+export async function startPractice(project: ProjectRow, kind: PracticeKind | null) {
+  const topics = await mapped(project);
   const focus = chooseTopics(project, topics, 2, false);
   return begin(project, "practice", focus, async (stage) => {
     const names = focus.map((t) => t.name);
-    const parts: Part[] = hasAi() ? [{ text: material(project.id, names, Math.min(60_000, materialBudget())) }] : [];
-    const nth = one<{ n: number }>("SELECT count(*) n FROM activities WHERE project_id=? AND phase='practice'", project.id)!.n;
+    const parts: Part[] = hasAi() ? [{ text: await material(project.id, names, Math.min(60_000, materialBudget())) }] : [];
+    const nth = (await one<{ n: number }>("SELECT count(*) n FROM activities WHERE project_id=? AND phase='practice'", project.id))!.n;
     let problem = "";
     for (let go = 0; go < 3; go++) {
-      stage(go ? "Checking a new version" : "Setting an exercise");
+      await stage(go ? "Checking a new version" : "Setting an exercise");
       const r = await ask("practice", !!project.sample, { kind, topics, nth }, { prompt: p.P.practice(p.topicList(topics), names, go === 2 && !kind ? "explain" : kind, problem), parts, schema: p.practiceSchema });
       const topic = topics[r.topic - 1] ?? focus[0]!;
-      stage("Checking the exercise");
+      await stage("Checking the exercise");
       const built = await buildPractice(r).catch((e) => (e instanceof Error ? e.message : "It did not work."));
       if (typeof built !== "string") return { kind: "practice", topicId: topic.id, topic: topic.name, reason: r.reason, ...built } as PracticeData;
       problem = built;
@@ -576,9 +577,9 @@ const plainValue = (s: string) => s.replace(/\s+/g, "").replace(/"/g, "'").repla
 export async function step(project: ProjectRow, row: ActivityRow, answers: string[]) {
   const d = JSON.parse(row.data!) as Data;
   if (row.status !== "ready" || d.kind !== "practice") throw new HttpError(409, "This exercise is finished.");
-  const save = () => {
+  const save = async () => {
     // Only the first of two identical requests may move the exercise forward.
-    if (!run("UPDATE activities SET data=? WHERE id=? AND data=? AND status='ready'", JSON.stringify(d), row.id, row.data).changes) throw new HttpError(409, "That step was already handed in.");
+    if (!(await run("UPDATE activities SET data=? WHERE id=? AND data=? AND status='ready'", JSON.stringify(d), row.id, row.data)).changes) throw new HttpError(409, "That step was already handed in.");
   };
   if (d.type === "trace") {
     const it = d.items[d.index]!;
@@ -587,10 +588,10 @@ export async function step(project: ProjectRow, row: ActivityRow, answers: strin
     const shown = it.with === "line" ? (given ? `Line ${given}` : "") : it.with === "click" && it.frame ? labelFor(it.frame, given) : given;
     d.log.push({ question: it.question, correct: ok, given: shown, answer: it.show });
     d.index++;
-    save();
+    await save();
     if (d.index < d.items.length) return;
     const score = d.log.filter((l) => l.correct).length / d.log.length;
-    finishPractice(project, fresh(row.id), d, score, "Trace", { summary: score === 1 ? "Every step was right." : `You predicted ${d.log.filter((l) => l.correct).length} of ${d.log.length} steps.` });
+    await finishPractice(project, await fresh(row.id), d, score, "Trace", { summary: score === 1 ? "Every step was right." : `You predicted ${d.log.filter((l) => l.correct).length} of ${d.log.length} steps.` });
     return;
   }
   if (d.type !== "blanks") throw new HttpError(409, "This exercise is handed in all at once.");
@@ -604,10 +605,10 @@ export async function step(project: ProjectRow, row: ActivityRow, answers: strin
     }
     d.scores.push(score);
     d.round++;
-    save();
+    await save();
     const w = d.scores.map((_, i) => i + 1);
     const total = d.scores.reduce((n, s, i) => n + s * w[i]!, 0) / w.reduce((a, b) => a + b, 0);
-    finishPractice(project, fresh(row.id), d, total, "Blanks", { summary: score >= 0.8 ? "You rebuilt it from nothing. That one is yours now." : "You got through every round. Compare your version with the original.", good, fix, answer: d.text });
+    await finishPractice(project, await fresh(row.id), d, total, "Blanks", { summary: score >= 0.8 ? "You rebuilt it from nothing. That one is yours now." : "You got through every round. Compare your version with the original.", good, fix, answer: d.text });
     return;
   }
   d.last = cur.answers.map((a, i) => {
@@ -616,9 +617,9 @@ export async function step(project: ProjectRow, row: ActivityRow, answers: strin
   });
   d.scores.push(d.last.filter((x) => x.ok).length / d.last.length);
   d.round++;
-  save();
+  await save();
 }
-const fresh = (aid: string) => one<ActivityRow>("SELECT * FROM activities WHERE id=?", aid)!;
+const fresh = async (aid: string) => (await one<ActivityRow>("SELECT * FROM activities WHERE id=?", aid))!;
 
 function finishPractice(project: ProjectRow, row: ActivityRow, d: PracticeData, score: number, kind: string, extra: Partial<ActivityResult> & { summary: string }) {
   return record(project, row, score, () => addEvidence(project.id, d.topicId, `Practice: ${kind.toLowerCase()}`, score, 1.6), (changes) => ({ ...extra, changes }));
@@ -636,14 +637,14 @@ export async function submit(project: ProjectRow, row: ActivityRow, body: { answ
     if (d.kind === "test") return void (await gradeTest(project, row, d, body.answers ?? {}));
     if (d.kind === "practice" && d.type === "bug") {
       const ok = body.line === d.line;
-      return void finishPractice(project, row, d, ok ? 1 : 0, "Find the bug", { summary: ok ? `Yes, line ${d.line} is the problem.` : `The problem is on line ${d.line}.`, fix: [d.explanation], answer: d.fixed });
+      return void await finishPractice(project, row, d, ok ? 1 : 0, "Find the bug", { summary: ok ? `Yes, line ${d.line} is the problem.` : `The problem is on line ${d.line}.`, fix: [d.explanation], answer: d.fixed });
     }
     if (d.kind === "practice" && d.type === "explain") {
       const text = (body.text ?? "").trim();
       if (text.length < 10) throw new HttpError(422, "Write at least a sentence first.");
       const g = await ask("explainGrade", !!project.sample, { text, rubric: d.rubric }, { prompt: p.P.explainGrade(d.prompt, d.rubric), parts: [{ text: quote(text) }], schema: p.explainGradeSchema });
-      if (g.misconception) remember(project.id, g.misconception);
-      return void finishPractice(project, row, d, g.score, "Explain it back", { summary: g.summary, good: g.good, fix: g.fix, answer: g.answer });
+      if (g.misconception) await remember(project.id, g.misconception);
+      return void await finishPractice(project, row, d, g.score, "Explain it back", { summary: g.summary, good: g.good, fix: g.fix, answer: g.answer });
     }
     throw new HttpError(409, "There is nothing to hand in here.");
   } finally {
@@ -654,7 +655,7 @@ export async function submit(project: ProjectRow, row: ActivityRow, body: { answ
 /* ---------- learned offline ---------- */
 
 export async function learnedOffline(project: ProjectRow, input: { text: string; score: number | null; right: string; wrong: string; parts: Part[] }): Promise<ActivityResult> {
-  const topics = mapped(project);
+  const topics = await mapped(project);
   const facts = [
     input.text && `What they did:\n${input.text}`, input.score !== null && `Score they reported: ${input.score}%`,
     input.right && `Questions they got right: ${input.right}`, input.wrong && `Questions they got wrong: ${input.wrong}`,
@@ -666,23 +667,23 @@ export async function learnedOffline(project: ProjectRow, input: { text: string;
   const percent = input.score ?? r.percent;
   const hits = r.results.filter((x) => topics[x.topic - 1]);
   const score = percent !== null ? percent / 100 : hits.length ? hits.reduce((n, x) => n + x.score, 0) / hits.length : 0;
-  return record(project, null, score, () => {
-    for (const x of hits) addEvidence(project.id, topics[x.topic - 1]!.id, "Learned offline", x.score, 2, x.note);
-    if (percent !== null) run("INSERT INTO scores VALUES (?,?,?,?,?)", id(), project.id, "offline", percent, now());
-    r.misconceptions.forEach((m) => remember(project.id, m));
-    remember(project.id, `Offline work: ${r.summary}`);
+  return record(project, null, score, async () => {
+    for (const x of hits) await addEvidence(project.id, topics[x.topic - 1]!.id, "Learned offline", x.score, 2, x.note);
+    if (percent !== null) await run("INSERT INTO scores VALUES (?,?,?,?,?)", id(), project.id, "offline", percent, now());
+    for (const m of r.misconceptions) await remember(project.id, m);
+    await remember(project.id, `Offline work: ${r.summary}`);
   }, (changes) => ({ summary: r.summary, changes }));
 }
 
 /* ---------- moving on ---------- */
 
 const NEXT: Record<Phase, Phase> = { test: "learn", learn: "gaps", gaps: "practice", practice: "test" };
-export function advance(project: ProjectRow, to?: Phase) {
-  const open = newest(project.id, project.phase);
-  if (open?.status === "ready" && (project.phase === "learn" || project.phase === "gaps")) run("UPDATE activities SET status='done' WHERE id=?", open.id);
+export async function advance(project: ProjectRow, to?: Phase) {
+  const open = await newest(project.id, project.phase);
+  if (open?.status === "ready" && (project.phase === "learn" || project.phase === "gaps")) await run("UPDATE activities SET status='done' WHERE id=?", open.id);
   const next = to ?? NEXT[project.phase];
   const wrapped = !to && project.phase === "practice";
-  run("UPDATE projects SET phase=?, cycle=cycle+?, focus=CASE WHEN ? THEN '[]' ELSE focus END, updated=? WHERE id=?", next, wrapped ? 1 : 0, wrapped ? 1 : 0, now(), project.id);
+  await run("UPDATE projects SET phase=?, cycle=cycle+?, focus=CASE WHEN ? THEN '[]' ELSE focus END, updated=? WHERE id=?", next, wrapped ? 1 : 0, wrapped ? 1 : 0, now(), project.id);
 }
 
 /* ---------- what the browser may see ---------- */
@@ -690,13 +691,13 @@ export function advance(project: ProjectRow, to?: Phase) {
 export function viewOf(row: ActivityRow): Activity {
   return {
     id: row.id, phase: row.phase, status: row.status, stage: row.stage, error: row.error, topics: JSON.parse(row.topics),
-    view: row.data ? safeView(JSON.parse(row.data) as Data, row.id) : null, result: row.result ? JSON.parse(row.result) : null,
+    view: row.data ? safeView(JSON.parse(row.data) as Data) : null, result: row.result ? JSON.parse(row.result) : null,
   };
 }
 
-function safeView(d: Data, aid: string): ActivityView {
+function safeView(d: Data): ActivityView {
   if (d.kind === "test") return { kind: d.exam ? "exam" : "quick", format: d.format, reason: d.reason, minutes: d.minutes, questions: d.qs.map((x) => x.q) };
-  if (d.kind === "lecture") return { kind: "lecture", title: d.title, visualsOn: d.visualsOn, visuals: d.visuals, segments: d.segments, dropped: d.dropped, audio: !d.audio || (d.audio.status === "recording" && !recording.has(aid)) ? { status: "none", voice: d.audio?.voice ?? "Sulafat", mediaId: null, marks: [], seconds: 0 } : d.audio };
+  if (d.kind === "lecture") return { kind: "lecture", title: d.title, visualsOn: d.visualsOn, visuals: d.visuals, segments: d.segments, dropped: d.dropped, audio: !d.audio || (d.audio.status === "recording" && !isRecording(d.audio)) ? silent(d.audio?.voice ?? "Sulafat") : d.audio };
   if (d.kind === "chat") return { kind: "chat", messages: d.messages, starters: d.starters };
   const base = { reason: d.reason, topic: d.topic };
   if (d.type === "explain") return { kind: "explain", ...base, prompt: d.prompt, hints: d.hints };
@@ -709,7 +710,7 @@ function safeView(d: Data, aid: string): ActivityView {
   return { kind: "trace", ...base, title: d.title, mode: d.mode, question: it.question, answerWith: it.with, index: i, total: d.items.length, frame: it.frame, code: d.code, step: it.step, log: d.log } satisfies PracticeView;
 }
 
-export const latest = (project: ProjectRow, phase: Phase) => {
-  const r = newest(project.id, phase);
+export const latest = async (project: ProjectRow, phase: Phase) => {
+  const r = await newest(project.id, phase);
   return r && r.cycle === project.cycle ? viewOf(r) : null;
 };
