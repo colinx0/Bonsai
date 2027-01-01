@@ -7,6 +7,7 @@ import { all, clearStuck, id, now, one, readMedia, run, type ActivityRow, type P
 import * as ingest from "./ingest.ts";
 import * as journey from "./journey.ts";
 import { later } from "./later.ts";
+import { progressOf } from "./progress.ts";
 import { levelOf, scoredTopics } from "./mastery.ts";
 import { SAMPLE_NAME, SAMPLE_SOURCE, SAMPLE_TITLE } from "./sample/source.ts";
 import { SAMPLE_MAP } from "./sample/replies.ts";
@@ -134,7 +135,7 @@ app.get("/api/projects/:id", async (c) => {
   if (!fresh) throw new HttpError(404, "That project does not exist.");
   const p = fresh;
   const body: Project = {
-    id: p.id, name: p.name, type: p.type, sample: !!p.sample, phase: p.phase, cycle: p.cycle, mapStale: !!p.map_stale, mapStatus: p.map_status, mapError: p.map_error,
+    id: p.id, name: p.name, type: p.type, sample: !!p.sample, phase: p.phase, cycle: p.cycle, mapStale: !!p.map_stale, mapStatus: p.map_status, mapError: p.map_error, mapProgress: p.map_status === "building" ? progressOf(p.map_stage) : null,
     focus: JSON.parse(p.focus), level: await levelOf(p.id, p.type, topics), canExam: topics.length > 0,
     sources, history, notes,
     topics: topics.map((t) => ({ id: t.id, parentId: t.parent_id, name: t.name, summary: t.summary, weight: t.weight, hue: t.hue, mastery: t.mastery, evidence: t.evidence })),

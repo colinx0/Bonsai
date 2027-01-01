@@ -82,7 +82,8 @@ export const practiceSchema = z.object({
   topic: topicNo,
   explain: z.object({ prompt: z.string().max(500), hints: z.array(z.string().max(160)).max(4), rubric: z.array(z.string().max(240)).min(2).max(6) }).nullable(),
   blanks: z.object({ title: z.string().max(100), isCode: z.boolean(), text: z.string().min(60).max(1400), keyTerms: z.array(z.string().max(50)).min(3).max(10) }).nullable(),
-  bug: z.object({ task: z.string().max(400), fixedCode: z.string().max(2500), buggyCode: z.string().max(2500), explanation: z.string().max(500) }).nullable(),
+  bug: z.object({ task: z.string().max(400), fixedCode: z.string().max(2500), line: z.string().max(200).describe("The line of fixedCode that gets broken, copied exactly"),
+    broken: z.array(z.object({ line: z.string().max(200).describe("What that line becomes"), explanation: z.string().max(500).describe("What goes wrong and why") })).min(1).max(4) }).nullable(),
   trace: z.object({ title: z.string().max(100), algorithm: algorithmInput.nullable(), code: z.string().max(2000).nullable() }).nullable(),
 });
 export type RawPractice = z.infer<typeof practiceSchema>;
@@ -107,6 +108,9 @@ export function topicList(topics: Scored[]): string {
 }
 
 const catalog = Object.entries(ALGORITHMS).map(([k, v]) => `- ${k}: ${v}`).join("\n");
+/** Animations where each step has one clear next move that a student can predict. */
+export const TRACEABLE = ["binary_search", "linear_search", "insertion_sort", "selection_sort", "quick_sort", "bst_search", "tree_inorder", "tree_preorder", "tree_postorder", "tree_level_order", "bfs", "dfs", "dijkstra", "topological_sort", "stack", "queue", "linked_list_reverse"];
+const traceable = catalog.split("\n").filter((l) => TRACEABLE.some((n) => l.startsWith(`- ${n}:`))).join("\n");
 export const CODE_RULES = "Python 3, standard library only (collections, heapq, math, itertools, functools, bisect, random, dataclasses, typing). No input(), files, network, eval or getattr. It must finish quickly.";
 
 /* ---------- prompts ---------- */
@@ -117,7 +121,7 @@ Write it as an outline. List the topics in reading order, each one right after i
 - Level 1: the 3 to 6 main pillars of this material.
 - Level 2: the 2 to 4 big ideas inside each pillar.
 - Levels 3 to 6: break each idea into its parts, then those into the exact rules, steps, cases, formulas or common mistakes a student could be tested on.
-Every pillar must reach level 4 somewhere. Go to 5 or 6 where the material is rich, and stop earlier where it is thin. Aim for 35 to 65 topics in total. A topic that has any children should have at least two. Never repeat a name, and never pad with vague topics such as "Overview" or "Applications".
+Every pillar must reach level 4 somewhere. Go to 5 or 6 where the material is rich, and stop earlier where it is thin. Aim for 45 to 65 topics in total. A topic that has any children should have at least two. Never repeat a name, and never pad with vague topics such as "Overview" or "Applications".
 Cover all of the material and avoid overlap. Weight each one from 1 to 5 by how much it matters${type === "exam" ? " for an exam on this material" : " in real work"}.
 Write each summary as one plain sentence that says what the student needs to understand.
 ${old.length ? `The map already has these topics. Where one still fits, reuse its exact name so the student keeps their progress:\n${old.join("\n")}` : ""}`,
@@ -183,12 +187,13 @@ Work on one of these: ${focus.join(", ")}.
 ${kind ? `The student asked for this kind: ${kind}.` : "Pick the kind that suits the material:"}
 - explain: the student teaches an idea back to you. Best for concepts and trade-offs. Fill "explain". The rubric lists the points a complete answer makes.
 - blanks: a passage is hidden bit by bit until they rebuild it from memory. Best for definitions, proofs, steps and short code. Fill "blanks" with 60 to 130 words of prose, or 6 to 12 lines of code. keyTerms are exact words from the text, each a single word or symbol.
-- bug: they find the broken line. Best for implementation. Fill "bug". fixedCode is a correct Python program that prints its result. buggyCode is the same program with exactly one line changed, as a realistic mistake, so that it prints something different. Do not hint at the bug in comments. ${CODE_RULES}
+- bug: they find the broken line. Best for implementation. Fill "bug". fixedCode is a correct Python program that prints its result. Its example input must be big and uneven enough that a mistake shows up in what it prints. Pick one line that matters, and in "broken" write 3 different realistic mistakes for that one line, each of which changes the printed result. Work through the program to be sure it does. Never hint at a bug in comments. ${CODE_RULES}
 - trace: they predict the next steps. Best for algorithms and data structures. Fill "trace" with either an algorithm from the library below, or a short Python program (under 15 lines, with a loop or recursion). Leave the other null.
 Set the kinds you did not choose to null. In reason, tell the student in one sentence why this exercise suits them.
 
 Algorithm library (set inputs it does not use to null):
-${catalog}
+${traceable}
+For an idea that is not in this library, such as hashing or heaps, trace a Python program instead.
 ${problem ? `\nYour last attempt had a problem. Fix it: ${problem}` : ""}`,
 
   explainGrade: (prompt: string, rubric: string[]) => `The student was asked: "${prompt}"

@@ -80,9 +80,14 @@ CREATE TABLE IF NOT EXISTS uploads (
 CREATE TABLE IF NOT EXISTS limits (key TEXT PRIMARY KEY, n INTEGER NOT NULL, reset INTEGER NOT NULL);
 `;
 
+// Added later, so databases made before it need the column.
+const HAS_STAGE = "SELECT 1 FROM pragma_table_info('projects') WHERE name='map_stage'";
+const ADD_STAGE = "ALTER TABLE projects ADD COLUMN map_stage TEXT";
+
 async function hosted(url: string, authToken: string): Promise<Store> {
   const client = createClient({ url, authToken });
   await client.executeMultiple(SCHEMA);
+  if (!(await client.execute(HAS_STAGE)).rows.length) await client.execute(ADD_STAGE).catch((e) => { if (!/duplicate/i.test(String(e))) throw e; });
   const inside = new AsyncLocalStorage<Transaction>();
   const read = (r: ResultSet): Done => ({
     rows: r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i] instanceof ArrayBuffer ? new Uint8Array(row[i]) : row[i]]))),
@@ -114,6 +119,7 @@ async function onDisk(): Promise<Store> {
   const db = new DatabaseSync(process.env.BONSAI_DB ?? join(config.dataDir, "bonsai.db"));
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 4000; PRAGMA trusted_schema = OFF;");
   db.exec(SCHEMA);
+  if (!db.prepare(HAS_STAGE).get()) db.exec(ADD_STAGE);
   // Work in flight dies with the process, so say so instead of spinning forever.
   db.exec(`UPDATE activities SET status='error', error='The app restarted while this was being made. Try again.' WHERE status='generating'`);
   db.exec(`UPDATE projects SET map_status='error', map_error='The app restarted while the map was growing. Try again.' WHERE map_status='building'`);
@@ -205,7 +211,7 @@ export async function clearStuck(projectId: string) {
 export type ProjectRow = {
   id: string; user_id: string; name: string; type: "exam" | "skill"; sample: number;
   phase: "test" | "learn" | "gaps" | "practice"; cycle: number; map_stale: number;
-  map_status: "idle" | "building" | "error"; map_error: string | null; focus: string; created: number; updated: number;
+  map_status: "idle" | "building" | "error"; map_error: string | null; map_stage: string | null; focus: string; created: number; updated: number;
 };
 export type TopicRow = {
   id: string; project_id: string; parent_id: string | null; name: string; summary: string;

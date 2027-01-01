@@ -1,5 +1,6 @@
-import { WarningCircle, X } from "@phosphor-icons/react";
-import { useEffect, useRef, type ReactNode } from "react";
+import { Check, WarningCircle, X } from "@phosphor-icons/react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { Progress } from "../../shared/types.ts";
 
 export function Dialog({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -47,6 +48,45 @@ export function Growing({ label, hue = 130 }: { label: string; hue?: number }) {
       </svg>
       <p className="text-dim">{label}</p>
     </div>
+  );
+}
+
+/** A job that takes a while: how far along it is, what is happening now and what comes next. */
+export function Waiting({ progress: p, label }: { progress: Progress | null; label: string }) {
+  const arrived = useRef({ p, at: performance.now() }), most = useRef(0);
+  if (arrived.current.p !== p) arrived.current = { p, at: performance.now() };
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 200);
+    return () => clearInterval(t);
+  }, []);
+  if (!p) return <Growing label={label} />;
+  const since = performance.now() - arrived.current.at, step = (p.stepAge + since) / 1000;
+  // When nothing can be counted, creep toward the end of the step without ever claiming it is done.
+  const inside = p.part ?? 0.9 * (1 - Math.exp((-1.4 * step) / p.expect));
+  most.current = Math.max(most.current, p.from + (p.to - p.from) * inside);
+  const percent = Math.round(most.current * 100);
+  return (
+    <section aria-label={label} className="panel mx-auto max-w-xl p-6 sm:p-7">
+      <div className="flex items-baseline justify-between gap-4">
+        <h3 className="text-xl font-semibold">{label}</h3>
+        <span className="font-display text-2xl font-bold tabular-nums">{percent}%</span>
+      </div>
+      <div role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-valuetext={`${p.steps[p.at]}, ${percent} percent`} className="mt-4 h-3 overflow-hidden rounded-full bg-[#4a5450]">
+        <div className="h-full w-full origin-left rounded-full bg-leaf transition-transform duration-500 ease-out" style={{ transform: `scaleX(${most.current})` }} />
+      </div>
+      <ol className="mt-5 space-y-2.5">
+        {p.steps.map((s, i) => (
+          <li key={s} aria-current={i === p.at ? "step" : undefined} className={`flex gap-3 ${i === p.at ? "" : "text-dim"}`}>
+            <span className="grid size-6 shrink-0 place-items-center" aria-hidden>
+              {i < p.at ? <Check size={18} weight="bold" className="text-leaf" /> : i === p.at ? <svg viewBox="0 0 24 24" className="size-5"><circle cx="12" cy="12" r="10" fill="#4a5450" /><circle cx="12" cy="12" r="10" fill="var(--color-leaf)" className="growing" /></svg> : <span className="size-2 rounded-full bg-[#4a5450]" />}
+            </span>
+            <span className="min-w-0"><span className={i === p.at ? "font-medium" : ""}>{s}</span>{i === p.at && p.note && <span className="block text-[15px] text-dim">{p.note}</span>}</span>
+          </li>
+        ))}
+      </ol>
+      <p className="mt-5 text-sm tabular-nums text-dim">{Math.floor((p.age + since) / 1000)} seconds so far</p>
+    </section>
   );
 }
 

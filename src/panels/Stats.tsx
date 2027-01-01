@@ -3,7 +3,7 @@ import { motion, useReducedMotion } from "motion/react";
 import { useState } from "react";
 import type { Level, Project, ProjectType, Topic } from "../../shared/types.ts";
 import { MindMap } from "../components/mindmap.tsx";
-import { Growing, Problem } from "../components/ui.tsx";
+import { Problem, Waiting } from "../components/ui.tsx";
 import { api, useAct } from "../lib/api.ts";
 import { pastel } from "../lib/color.ts";
 
@@ -39,7 +39,7 @@ export function Stats({ project, go }: { project: Project; go: (tab: "sources" |
   const topic = project.topics.find((t) => t.id === sel);
   const readable = project.sources.some((s) => s.status === "ready");
 
-  if (project.mapStatus === "building") return <Growing label="Reading your sources and growing the map. This can take a minute." />;
+  if (project.mapStatus === "building") return <Waiting progress={project.mapProgress} label={project.topics.length ? "Updating your map" : "Growing your map"} />;
   if (!project.topics.length)
     return (
       <div className="mx-auto max-w-md py-20 text-center">

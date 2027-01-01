@@ -9,7 +9,8 @@
   },
   "scripts": {
     "dev": "concurrently -k -n api,web -c green,magenta \"npm:dev:api\" \"npm:dev:web\"",
-    "dev:api": "node --watch-path=server --watch-path=shared server/index.ts",
+    "dev:watch": "concurrently -k -n api,web -c green,magenta \"node --watch-path=server --watch-path=shared server/index.ts\" \"npm:dev:web\"",
+    "dev:api": "node server/index.ts",
     "dev:web": "vite",
     "build": "vite build",
     "build:vercel": "node scripts/vercel.ts",

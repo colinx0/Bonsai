@@ -17,7 +17,7 @@ export function humanize(s: string): string {
 /** Code keeps its layout: long dashes just become hyphens. */
 export const plainDashes = (s: string) => s.replace(/[\u2012-\u2015]/g, "-");
 
-const CODE_KEYS = new Set(["code", "buggyCode", "fixedCode", "starter"]);
+const CODE_KEYS = new Set(["code", "line", "fixedCode", "starter"]);
 
 export function humanizeDeep<T>(value: T, key = ""): T {
   if (typeof value === "string") return (CODE_KEYS.has(key) ? plainDashes(value) : humanize(value)) as T;

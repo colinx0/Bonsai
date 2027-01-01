@@ -10,6 +10,7 @@ import { material } from "./ingest.ts";
 import { later } from "./later.ts";
 import { addEvidence, scoredTopics, type Scored } from "./mastery.ts";
 import { HttpError } from "./security.ts";
+import { progressOf, track, type Step, type Tracker } from "./progress.ts";
 import { answersMatch } from "./text.ts";
 import { runAlgorithm } from "./visuals/algorithms.ts";
 import { findDiagram, storeDiagram } from "./visuals/diagrams.ts";
@@ -87,17 +88,17 @@ async function mapped(project: ProjectRow) {
 
 /* ---------- background jobs ---------- */
 
-type Job = (stage: (s: string) => Promise<void>) => Promise<Data>;
+type Job = (go: Tracker) => Promise<Data>;
 
-async function begin(project: ProjectRow, phase: Phase, topics: Scored[], job: Job, after?: (aid: string) => Promise<void>): Promise<string> {
+async function begin(project: ProjectRow, phase: Phase, topics: Scored[], steps: readonly Step[], job: Job, after?: (aid: string) => Promise<void>): Promise<string> {
   if (await one("SELECT 1 FROM activities WHERE project_id=? AND status='generating'", project.id)) throw new HttpError(409, "Something is already being made. Give it a moment.");
   const aid = id();
+  const go = track(steps, (s) => run("UPDATE activities SET stage=? WHERE id=? AND status='generating'", s, aid));
   await run("DELETE FROM activities WHERE project_id=? AND phase=? AND status IN ('error','ready')", project.id, phase);
-  await run("INSERT INTO activities (id,project_id,phase,cycle,status,stage,topics,created) VALUES (?,?,?,?,'generating','Reading your sources',?,?)", aid, project.id, phase, project.cycle, JSON.stringify(topics.map((t) => t.name)), now());
-  const stage = (s: string) => run("UPDATE activities SET stage=? WHERE id=?", s, aid).then(() => {}, () => {});
+  await run("INSERT INTO activities (id,project_id,phase,cycle,status,stage,topics,created) VALUES (?,?,?,?,'generating',?,?,?)", aid, project.id, phase, project.cycle, go.first(), JSON.stringify(topics.map((t) => t.name)), now());
   later((async () => {
     try {
-      const d = await job(stage);
+      const d = await job(go).finally(go.end);
       await run("UPDATE activities SET status='ready', data=?, stage='' WHERE id=? AND status='generating'", JSON.stringify(d), aid);
     } catch (e) {
       if (!(e instanceof HttpError)) console.error("[job]", e);
@@ -110,12 +111,15 @@ async function begin(project: ProjectRow, phase: Phase, topics: Scored[], job: J
 
 /* ---------- map ---------- */
 
+const MAP_STEPS = [["Reading your sources", 4], ["Mapping the topics", 7], ["Drawing the map", 1]] as const;
+
 export async function buildMap(project: ProjectRow) {
   if (project.map_status === "building") throw new HttpError(409, "The map is already growing.");
   if (!(await one("SELECT 1 FROM sources WHERE project_id=? AND status='ready'", project.id))) throw new HttpError(409, "Add a source first.");
   if (!hasAi() && !project.sample) throw new HttpError(503, "Connect a free AI key to study your own material. The sample project works without one.");
-  await run("UPDATE projects SET map_status='building', map_error=NULL, map_stale=0, updated=? WHERE id=?", now(), project.id);
-  later(growMap(project).then(
+  const go = track(MAP_STEPS, (s) => run("UPDATE projects SET map_stage=? WHERE id=?", s, project.id));
+  await run("UPDATE projects SET map_status='building', map_error=NULL, map_stale=0, map_stage=?, updated=? WHERE id=?", go.first(), now(), project.id);
+  later(growMap(project, go).finally(go.end).then(
     () => run("UPDATE projects SET map_status='idle', updated=? WHERE id=?", now(), project.id),
     async (e) => {
       if (!(e instanceof HttpError)) console.error("[map]", e);
@@ -124,13 +128,14 @@ export async function buildMap(project: ProjectRow) {
   ));
 }
 
-async function growMap(project: ProjectRow) {
+async function growMap(project: ProjectRow, go: Tracker) {
   const old = await scoredTopics(project.id);
   const r = await ask("map", !!project.sample, {}, {
     prompt: p.P.map(project.name, project.type, old.map((t) => t.name)),
     parts: hasAi() ? [{ text: await material(project.id, [], materialBudget()) }] : [],
-    schema: p.mapSchema,
+    schema: p.mapSchema, light: true, ...go.writing(1, "name", 52, (n, newest) => `${n} ${n === 1 ? "topic" : "topics"} so far. Just added ${newest}.`),
   });
+  go.step(2, `${r.topics.length} topics`);
   await saveMap(project.id, r.topics, old);
 }
 
@@ -177,14 +182,16 @@ export async function saveMap(projectId: string, outline: p.Outline, old: Scored
 export async function startTest(project: ProjectRow, exam: boolean) {
   const topics = await mapped(project);
   const focus = exam ? topics.filter((t) => !t.parent_id) : chooseTopics(project, topics, 5, true);
-  return begin(project, "test", focus, async (stage) => {
+  const steps = [["Reading your sources", 3], [exam ? "Writing your practice exam" : "Writing the questions", exam ? 14 : 6], ["Checking the questions", 1]] as const;
+  return begin(project, "test", focus, steps, async (go) => {
     const names = focus.map((t) => t.name);
     const parts: Part[] = hasAi() ? [{ text: await material(project.id, exam ? [] : names, materialBudget()) }] : [];
-    await stage(exam ? "Writing your practice exam" : "Picking the right questions");
+    const watch = go.writing(1, "prompt", exam ? 17 : 8, (n) => `${n} ${n === 1 ? "question" : "questions"} written`);
     const sample = !!project.sample, list = p.topicList(topics);
     const r = exam
-      ? { ...(await ask("exam", sample, { topics }, { prompt: p.P.exam(project.name, list), parts, schema: p.examSchema })), format: "mixed" as const, reason: "A full run at everything on your map." }
-      : { ...(await ask("quick", sample, { topics, focus: trailNames(focus, topics), cycle: project.cycle }, { prompt: p.P.quick(list, names), parts, schema: p.quickSchema })), minutes: 4 };
+      ? { ...(await ask("exam", sample, { topics }, { prompt: p.P.exam(project.name, list), parts, schema: p.examSchema, light: true, ...watch })), format: "mixed" as const, reason: "A full run at everything on your map." }
+      : { ...(await ask("quick", sample, { topics, focus: trailNames(focus, topics), cycle: project.cycle }, { prompt: p.P.quick(list, names), parts, schema: p.quickSchema, light: true, ...watch })), minutes: 4 };
+    go.step(2);
     const qs = r.questions.flatMap((q) => toStored(q, topics, exam ? null : r.format as "flashcards" | "mcq" | "blanks"));
     if (qs.length < 3) throw new HttpError(503, "The questions came out badly this time. Try again.");
     return { kind: "test", exam, format: r.format, reason: r.reason, minutes: r.minutes, qs };
@@ -342,24 +349,32 @@ export async function readReply(row: ActivityRow, index: number, voice: VoiceId)
 export async function startLearn(project: ProjectRow, visualsOn: boolean, voice: VoiceId) {
   const topics = await mapped(project);
   const focus = chooseTopics(project, topics, 2, false);
-  const aid = await begin(project, "learn", focus, async (stage) => {
+  const write = visualsOn ? 2 : 0;
+  const steps: Step[] = [...(visualsOn ? [["Choosing visuals", 5], ["Making the visuals", 10]] as const : []), ["Planning the lesson", 12], ["Writing the lesson", 12]];
+  const aid = await begin(project, "learn", focus, steps, async (go) => {
     const names = focus.map((t) => t.name), sample = !!project.sample;
     const list = p.topicList(topics);
     const parts: Part[] = hasAi() ? [{ text: await material(project.id, names, Math.min(60_000, materialBudget())) }] : [];
     const visuals: Visual[] = [], dropped: string[] = [];
     if (visualsOn) {
-      await stage("Choosing visuals");
-      const plan = await ask("plan", sample, { focus: trailNames(focus, topics) }, { prompt: p.P.plan(names, list), parts, schema: p.planSchema });
-      for (const [i, need] of plan.visuals.entries()) {
-        await stage({ algorithm: "Working through the algorithm", code: "Running the code", diagram: "Finding a diagram and checking it" }[need.kind]);
+      const plan = await ask("plan", sample, { focus: trailNames(focus, topics) }, { prompt: p.P.plan(names, list), parts, schema: p.planSchema, light: true, onSwitch: go.writing(0, "title", 3, () => "").onSwitch });
+      const doing = { algorithm: "Working through", code: "Running the code for", diagram: "Finding and checking a diagram for" };
+      const say = (v: p.VisualNeed) => `${doing[v.kind]} ${v.title}`;
+      go.step(1, say(plan.visuals[0]!));
+      let made = 0;
+      const left = new Set(plan.visuals);
+      const all = await Promise.all(plan.visuals.map(async (need, i) => {
         const v = await makeVisual(project, need, `v${i + 1}`).catch((e) => (console.warn("[visual]", String(e).slice(0, 300)), null));
-        if (v) visuals.push(v);
-        else dropped.push(need.title);
-      }
+        left.delete(need);
+        const [next] = left;
+        go.part(++made / plan.visuals.length, next ? say(next) : "");
+        return v;
+      }));
+      all.forEach((v, i) => { if (v) visuals.push(v); else dropped.push(plan.visuals[i]!.title); });
     }
-    await stage("Writing the lesson");
+    go.step(write);
     const r = await ask("lecture", sample, { focus: trailNames(focus, topics), visuals: visuals.map((v) => v.id), visualsOn: visuals.length > 0 }, {
-      prompt: p.P.lecture(names, list, await studentNotes(project.id), visuals.length ? visuals.map(describe).join("\n\n") : null), parts, schema: p.lectureSchema,
+      prompt: p.P.lecture(names, list, await studentNotes(project.id), visuals.length ? visuals.map(describe).join("\n\n") : null), parts, schema: p.lectureSchema, ...go.writing(write + 1, "say", 20, (n) => `Part ${n} of about 20`),
     });
     const segments = r.segments.map((s) => {
       const v = visuals.find((x) => x.id === s.visual);
@@ -412,26 +427,29 @@ export async function chat(project: ProjectRow, row: ActivityRow, text: string) 
 export async function startPractice(project: ProjectRow, kind: PracticeKind | null) {
   const topics = await mapped(project);
   const focus = chooseTopics(project, topics, 2, false);
-  return begin(project, "practice", focus, async (stage) => {
+  const steps = [["Reading your sources", 3], ["Writing the exercise", 4], ["Checking that it works", 5]] as const;
+  return begin(project, "practice", focus, steps, async (go) => {
     const names = focus.map((t) => t.name);
     const parts: Part[] = hasAi() ? [{ text: await material(project.id, names, Math.min(60_000, materialBudget())) }] : [];
     const nth = (await one<{ n: number }>("SELECT count(*) n FROM activities WHERE project_id=? AND phase='practice'", project.id))!.n;
     let problem = "";
-    for (let go = 0; go < 3; go++) {
-      await stage(go ? "Checking a new version" : "Setting an exercise");
-      const r = await ask("practice", !!project.sample, { kind, topics, nth }, { prompt: p.P.practice(p.topicList(topics), names, go === 2 && !kind ? "explain" : kind, problem), parts, schema: p.practiceSchema });
+    for (let round = 0; round < 3; round++) {
+      const r = await ask("practice", !!project.sample, { kind, topics, nth }, { prompt: p.P.practice(p.topicList(topics), names, round === 2 && !kind ? "explain" : kind, problem), parts, schema: p.practiceSchema, light: true, ...(round ? {} : go.writing(1, "reason", 1, () => "")) });
       const topic = topics[r.topic - 1] ?? focus[0]!;
-      await stage("Checking the exercise");
+      go.step(2, round ? "Checking the new version" : "");
       const built = await buildPractice(r).catch((e) => (e instanceof Error ? e.message : "It did not work."));
       if (typeof built !== "string") return { kind: "practice", topicId: topic.id, topic: topic.name, reason: r.reason, ...built } as PracticeData;
       problem = built;
+      console.warn(`[practice] ${r.kind} failed a check: ${built.slice(0, 200)}`);
+      go.step(2, "That one failed a check, so a new one is being written.");
       if (!hasAi()) break;
     }
     throw new HttpError(503, "The exercise did not pass its checks. Try again or pick another kind.");
   });
 }
 
-const codeLines = (s: string) => s.replace(/\s+$/, "").split("\n").map((l) => l.trimEnd());
+/** Sometimes a model writes the two characters \\n where it means a new line. */
+const codeLines = (s: string) => (s.includes("\n") ? s : s.replaceAll("\\n", "\n")).replace(/\s+$/, "").split("\n").map((l) => l.trimEnd());
 
 async function buildPractice(r: p.RawPractice): Promise<object> {
   if (r.kind === "explain" && r.explain) return { type: "explain", ...r.explain };
@@ -440,15 +458,18 @@ async function buildPractice(r: p.RawPractice): Promise<object> {
     return { type: "blanks", title: r.blanks.title, isCode: r.blanks.isCode, text: r.blanks.text, rounds, round: 0, scores: [], last: null };
   }
   if (r.kind === "bug" && r.bug) {
-    const good = codeLines(r.bug.fixedCode), bad = codeLines(r.bug.buggyCode);
-    if (good.length !== bad.length) throw new Error("fixedCode and buggyCode must have the same number of lines.");
-    const diff = good.flatMap((l, i) => (l === bad[i] ? [] : [i + 1]));
-    if (diff.length !== 1) throw new Error(`Exactly one line must differ, but ${diff.length} do.`);
-    // Both versions really run, so the bug is a real one.
-    const [a, b] = await runPython([{ code: good.join("\n") }, { code: bad.join("\n") }]);
+    const good = codeLines(r.bug.fixedCode), at = good.findIndex((l) => l.trim() === r.bug!.line.trim());
+    if (at < 0 || !r.bug.line.trim()) throw new Error("line must be copied exactly from fixedCode.");
+    const indent = /^\s*/.exec(good[at]!)![0];
+    const tries = r.bug.broken.map((x) => ({ ...x, code: good.with(at, indent + x.line.trim()) })).filter((x) => x.line.trim() && !x.line.trim().includes("\n") && x.code[at] !== good[at]);
+    // Every version really runs, so the bug is a real one. The first that shows is used.
+    const [a, ...rest] = await runPython([good, ...tries.map((x) => x.code)].map((x) => ({ code: x.join("\n") })));
     if (!a!.ok || !a!.stdout.trim()) throw new Error(`fixedCode failed: ${a!.error ?? "it printed nothing"}`);
-    if (b!.ok && b!.stdout === a!.stdout) throw new Error("buggyCode prints the same thing as fixedCode, so the bug is invisible.");
-    return { type: "bug", task: r.bug.task, code: bad.join("\n"), fixed: good[diff[0]! - 1]!.trim(), line: diff[0], expected: short(a!.stdout.trim(), 600), actual: short((b!.stdout + (b!.error ? `\n${b!.error}` : "")).trim(), 600), explanation: r.bug.explanation };
+    // A typo is no puzzle, so a version that cannot even start does not count.
+    const hit = rest.findIndex((b) => b.stdout !== a!.stdout && !b.error?.startsWith("SyntaxError"));
+    if (hit < 0) throw new Error("None of the broken lines changed what the program prints. Use an input where the mistake shows.");
+    const bug = tries[hit]!, b = rest[hit]!;
+    return { type: "bug", task: r.bug.task, code: bug.code.join("\n"), fixed: good[at]!.trim(), line: at + 1, expected: short(a!.stdout.trim(), 600), actual: short((b.stdout + (b.error ? `\n${b.error}` : "")).trim(), 600), explanation: bug.explanation };
   }
   if (r.kind === "trace" && r.trace) {
     if (r.trace.algorithm) {
@@ -690,7 +711,7 @@ export async function advance(project: ProjectRow, to?: Phase) {
 
 export function viewOf(row: ActivityRow): Activity {
   return {
-    id: row.id, phase: row.phase, status: row.status, stage: row.stage, error: row.error, topics: JSON.parse(row.topics),
+    id: row.id, phase: row.phase, status: row.status, progress: row.status === "generating" ? progressOf(row.stage) : null, error: row.error, topics: JSON.parse(row.topics),
     view: row.data ? safeView(JSON.parse(row.data) as Data) : null, result: row.result ? JSON.parse(row.result) : null,
   };
 }

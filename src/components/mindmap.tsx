@@ -3,7 +3,7 @@ import { select } from "d3-selection";
 import "d3-transition";
 import { zoom, zoomIdentity, type ZoomBehavior, type ZoomTransform } from "d3-zoom";
 import { useReducedMotion, motion } from "motion/react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { Topic } from "../../shared/types.ts";
 import { pastel, pastelInk } from "../lib/color.ts";
 import { play } from "../lib/sound.ts";
@@ -130,7 +130,7 @@ export function MindMap({ name, topics, overall, selected, onSelect, picture }: 
   const still = useReducedMotion();
   const [size, setSize] = useState({ w: 0, h: 0 });
   const [k, setK] = useState(0.5), [close, setClose] = useState(false), [near, setNear] = useState<string | null>(null);
-  const zoomer = useRef<ZoomBehavior<SVGSVGElement, unknown> | null>(null), moved = useRef(false), closeNow = useRef(false);
+  const zoomer = useRef<ZoomBehavior<SVGSVGElement, unknown> | null>(null), moved = useRef(false), closeNow = useRef(false), chosen = useRef(-1e4);
   useLayoutEffect(() => {
     const o = new ResizeObserver(([e]) => {
       const w = Math.round(e!.contentRect.width);
@@ -158,7 +158,8 @@ export function MindMap({ name, topics, overall, selected, onSelect, picture }: 
     else s.transition().duration(ms).call(zoomer.current.transform, t);
   };
 
-  useEffect(() => {
+  // Before the browser paints. Any later, and one frame shows a stray branch where the map has not been placed yet.
+  useLayoutEffect(() => {
     if (!size.w || !svg.current) return;
     const home = whole();
     const z = zoom<SVGSVGElement, unknown>()
@@ -178,7 +179,8 @@ export function MindMap({ name, topics, overall, selected, onSelect, picture }: 
     const s = select(svg.current);
     if (!picture) s.call(z).on("dblclick.zoom", null);
     const pick = spots.find((x) => x.t.id === selected);
-    fly(pick && !moved.current ? viewOf(pick) : home, 0);
+    // Opening the details makes the map narrower, so let that glide along with the zoom.
+    fly(pick && !moved.current ? viewOf(pick) : home, performance.now() - chosen.current < 300 ? 650 : 0);
     return () => { s.interrupt().on(".zoom", null); };
   }, [spots, size.w, size.h, picture]);
 
@@ -187,10 +189,11 @@ export function MindMap({ name, topics, overall, selected, onSelect, picture }: 
     return frame(s.parent ? [...family, s.parent] : family, 1.15);
   };
   const first = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (first.current) { first.current = false; return; }
     const s = spots.find((x) => x.t.id === selected);
     moved.current = false;
+    chosen.current = performance.now();
     fly(s ? viewOf(s) : whole());
   }, [selected]);
 

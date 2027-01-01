@@ -81,17 +81,24 @@ test("files are judged by their bytes", () => {
 
 test("Gemini: falls back when a model hits its limit, repairs bad JSON, strips dashes", async () => {
   const real = globalThis.fetch;
+  const heard: string[] = [];
   const calls: { url: string; body: any; key: string | null }[] = [];
-  const reply = (text: string) => Response.json({ candidates: [{ content: { parts: [{ text: "hidden", thought: true }, { text }] } }] });
+  const reply = (text: string) => {
+    // Arrives in two pieces, cut in the middle of a line, as real replies do.
+    const line = (t: string) => `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "hidden", thought: true }, { text: t }] } }] })}\r\n\r\n`;
+    const all = new TextEncoder().encode(line(text.slice(0, 5)) + line(text.slice(5)));
+    return new Response(new ReadableStream({ start(c) { c.enqueue(all.slice(0, 40)); c.enqueue(all.slice(40)); c.close(); } }));
+  };
   globalThis.fetch = (async (url: string, init: RequestInit) => {
     calls.push({ url, body: JSON.parse(init.body as string), key: new Headers(init.headers).get("x-goog-api-key") });
     if (url.includes("/models/one:")) return new Response('{"error":{"details":[{"retryDelay":"17s"}]}}', { status: 429 });
     return calls.length === 2 ? reply('{"n":"wrong"}') : reply('{"n":4,"s":"yes \u2014 really"}');
   }) as typeof fetch;
   try {
-    const ask = { system: "s", parts: [{ text: "hi" }, { mime: "image/png", data: Buffer.from("x") }], schema: z.object({ n: z.number(), s: z.string().max(40) }) };
+    const ask = { system: "s", parts: [{ text: "hi" }, { mime: "image/png", data: Buffer.from("x") }], schema: z.object({ n: z.number(), s: z.string().max(40) }), onText: (t: string) => void heard.push(t) };
     assert.deepEqual(await askJson(ask), { n: 4, s: "yes, really" });
     assert.equal(calls.length, 3);
+    assert.deepEqual(heard.slice(0, 2), ['{"n":', '{"n":"wrong"}'], "the text is heard while it grows");
     assert.equal(calls[0]!.key, "test-key");
     assert.ok(!calls[0]!.url.includes("test-key"));
     assert.equal(calls[0]!.body.contents[0].parts[1].inlineData.mimeType, "image/png");
@@ -110,6 +117,10 @@ test("a slow AI model is overtaken and a failed one is replaced at once", async 
   assert.equal(await firstAnswer([after(60, "first"), after(200, "second")], 20), "first");
   assert.equal(await firstAnswer([after(1, null), after(1, null)], 20), null);
   await assert.rejects(firstAnswer([() => Promise.reject(new Error("bad key")), after(5, "no")], 20), /bad key/);
+  let spare = 0;
+  const talking = (alive: () => void) => new Promise<string>((r) => { const t = setInterval(alive, 10); setTimeout(() => { clearInterval(t); r("steady"); }, 120); });
+  assert.equal(await firstAnswer([talking, async () => (spare++, "extra")], 60), "steady");
+  assert.equal(spare, 0, "a model that is already writing is not overtaken");
   let calls = 0;
   await firstAnswer([after(1, "done"), async () => (calls++, "extra")], 10);
   await new Promise((r) => setTimeout(r, 40));
@@ -149,4 +160,26 @@ test("a branch averages its tips, and a result for a branch reaches all of them"
   const rows = [row("p", null), row("a", "p"), row("b", "p"), row("a1", "a"), row("a2", "a"), row("a2x", "a2")];
   assert.deepEqual(leavesUnder(rows[0]!, rows).map((r) => r.id), ["a1", "a2x", "b"]);
   assert.deepEqual(leavesUnder(rows[2]!, rows).map((r) => r.id), ["b"]);
+});
+
+test("progress only moves forward and counts what has been written", async () => {
+  const { progressOf, track } = await import("../server/progress.ts");
+  const saved: string[] = [];
+  const go = track([["Reading", 2], ["Writing", 6], ["Checking", 2]], async (s) => void saved.push(s), 1);
+  const read = () => progressOf(saved.at(-1)!)!, wait = () => new Promise((r) => setTimeout(r, 15));
+  const w = go.writing(1, "name", 4, (n, newest) => `${n}: ${newest}`);
+  w.onText('{"a":[{"name":"Heaps"},{"name":"Has');
+  await wait();
+  assert.deepEqual([read().at, read().note, read().part, read().from, read().to], [1, "1: Heaps", 0.25, 0.2, 0.8]);
+  w.onText('{"a":[{"na');
+  go.step(0, "back");
+  await wait();
+  assert.equal(read().at, 1);
+  assert.equal(read().part, 0.25);
+  await go.end();
+  const n = saved.length;
+  go.step(2);
+  await wait();
+  assert.equal(saved.length, n, "nothing is saved after the end");
+  assert.equal(progressOf("Reading your sources"), null);
 });

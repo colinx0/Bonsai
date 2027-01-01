@@ -55,6 +55,7 @@ export type Project = {
   mapStale: boolean;
   mapStatus: "idle" | "building" | "error";
   mapError: string | null;
+  mapProgress: Progress | null;
   focus: string[];
   level: Level;
   sources: Source[];
@@ -191,7 +192,7 @@ export type Activity = {
   id: string;
   phase: Phase;
   status: "generating" | "ready" | "done" | "error";
-  stage: string;
+  progress: Progress | null;
   error: string | null;
   topics: string[];
   view: ActivityView | null;
@@ -206,4 +207,19 @@ export type ActivityResult = {
   fix?: string[];
   answer?: string;
   changes: { topic: string; before: number; after: number; hue: number }[];
+};
+
+/** How far along a job is. `from` and `to` are where the current step starts and ends on the bar, from 0 to 1. */
+export type Progress = {
+  steps: string[];
+  at: number;
+  note: string;
+  from: number;
+  to: number;
+  /** How much of this step is done, or null when only time can tell. */
+  part: number | null;
+  /** Seconds this step usually takes. */
+  expect: number;
+  age: number;
+  stepAge: number;
 };

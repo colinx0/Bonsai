@@ -40,7 +40,6 @@ def visit_order(start):
     return order
 
 print(visit_order("a"))`;
-export const BUG_BROKEN = BUG_FIXED.replace("queue.popleft()", "queue.pop()");
 
 export const TRACE_CODE = `def count_paths(graph, node, goal):
     if node == goal:

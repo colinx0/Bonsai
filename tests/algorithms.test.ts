@@ -90,3 +90,13 @@ test("bad input is refused, and focus always points at something real", () => {
       assert.doesNotMatch(f.note, /undefined|NaN|\u2014/);
     }
 });
+
+test("every algorithm offered for tracing has steps to predict", async () => {
+  const { TRACEABLE } = await import("../server/ai/prompts.ts");
+  for (const name of TRACEABLE) {
+    assert.ok(name in ALGORITHMS, name);
+    const values = name === "stack" || name === "queue" ? [1, 2, 3, null, null, null] : [5, 2, 8, 1, 9, 4, 7];
+    const frames = go(name as Algorithm, { values, target: 1, edges: edges("ab1 ac2 bd3 cd4 de5"), start: "a" });
+    assert.ok(frames.filter((f) => f.ask).length >= 2, name);
+  }
+});

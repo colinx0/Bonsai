@@ -5,11 +5,17 @@ import { humanizeDeep } from "../text.ts";
 import type { AiStatus } from "../../shared/types.ts";
 
 export type Part = { text: string } | { mime: string; data: Buffer } | { youtube: string };
-export type Ask<S extends z.ZodType> = {
+export type Watch = {
+  /** Called with everything written so far, each time more arrives. */
+  onText?: (soFar: string) => void;
+  /** Called when a second model is brought in because the first is slow or unavailable. */
+  onSwitch?: () => void;
+};
+export type Ask<S extends z.ZodType> = Watch & {
   system: string;
   parts: Part[];
   schema: S;
-  /** Short jobs use the lighter models, which have a larger free allowance. */
+  /** The lighter models answer in seconds and have a larger free allowance. The others think longer. */
   light?: boolean;
 };
 
@@ -87,8 +93,8 @@ async function gemini(ask: Ask<z.ZodType>): Promise<string> {
     generationConfig: { responseMimeType: "application/json", ...(strict && { responseJsonSchema: schemaFor(ask.schema, [...NOISE, ...LIMITS]) }) },
   });
   const send = (m: string, strict: boolean) =>
-    post(`${config.gemini.base}/models/${encodeURIComponent(m)}:generateContent`, { "x-goog-api-key": config.gemini.key }, body(strict), ask.light ? 40_000 : 100_000);
-  const tryModel = async (m: string): Promise<string | null> => {
+    post(`${config.gemini.base}/models/${encodeURIComponent(m)}:streamGenerateContent?alt=sse`, { "x-goog-api-key": config.gemini.key }, body(strict), ask.light ? 40_000 : 100_000);
+  const tryModel = async (m: string, alive: () => void): Promise<string | null> => {
     let res: Response;
     try {
       res = await send(m, true);
@@ -97,9 +103,16 @@ async function gemini(ask: Ask<z.ZodType>): Promise<string> {
         res = await send(m, false);
       }
       if (res.ok) {
-        const j = (await res.json()) as { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] }; finishReason?: string }[] };
-        const text = j.candidates?.[0]?.content?.parts?.filter((p) => !p.thought).map((p) => p.text ?? "").join("");
-        if (!text) console.warn(`[ai] ${m} returned nothing (${j.candidates?.[0]?.finishReason ?? "blocked"})`);
+        let text = "", why = "blocked";
+        for await (const j of events(res)) {
+          const c = j.candidates?.[0];
+          text += c?.content?.parts?.filter((p) => !p.thought).map((p) => p.text ?? "").join("") ?? "";
+          why = c?.finishReason ?? why;
+          if (!text) continue;
+          alive();
+          ask.onText?.(text);
+        }
+        if (!text) console.warn(`[ai] ${m} returned nothing (${why})`);
         return text || null;
       }
     } catch {
@@ -117,16 +130,37 @@ async function gemini(ask: Ask<z.ZodType>): Promise<string> {
     if (/API_KEY_INVALID|API key/i.test(detail) || res.status === 403) throw new HttpError(502, "Gemini rejected the API key. Check GEMINI_API_KEY in your .env file.");
     throw new HttpError(502, "Gemini could not process that. If you added an unusual file, try pasting its text.");
   };
-  const text = await firstAnswer((ask.light ? config.gemini.lightModels : config.gemini.models).map((m) => () => (cooling(m) ? Promise.resolve(null) : tryModel(m))), ask.light ? 12_000 : 30_000);
+  // For careful work the best model goes first. If it keeps the student waiting, a quick one steps in.
+  const [best, ...others] = config.gemini.models;
+  const order = ask.light ? config.gemini.lightModels : [...new Set([best!, ...config.gemini.lightModels, ...others])];
+  const text = await firstAnswer(order.filter((m) => !cooling(m)).map((m, i) => (alive) => {
+    if (i) ask.onSwitch?.();
+    return tryModel(m, alive);
+  }), ask.light ? 7_000 : 12_000);
   if (text) return text;
   throw new Busy("Gemini is at its free limit.");
+}
+
+type Chunk = { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] }; finishReason?: string }[] };
+/** Reads a reply piece by piece while the model is still writing it. */
+async function* events(res: Response): AsyncGenerator<Chunk> {
+  const words = new TextDecoder();
+  let held = "";
+  for await (const bytes of res.body!) {
+    held += words.decode(bytes, { stream: true });
+    const lines = held.split(/\r?\n/);
+    held = lines.pop()!;
+    for (const l of lines) if (l.startsWith("data:")) yield JSON.parse(l.slice(5)) as Chunk;
+  }
+  if (held.startsWith("data:")) yield JSON.parse(held.slice(5)) as Chunk;
 }
 
 /**
  * Tries each option in turn and returns the first real answer. An option that
  * fails is replaced at once. One that is only slow keeps going while the next starts.
+ * Calling `alive` shows that an answer is on its way, which buys it more time.
  */
-export function firstAnswer(options: (() => Promise<string | null>)[], patience: number): Promise<string | null> {
+export function firstAnswer(options: ((alive: () => void) => Promise<string | null>)[], patience: number): Promise<string | null> {
   return new Promise((resolve, reject) => {
     let next = 0, running = 0, timer: NodeJS.Timeout | undefined;
     const start = () => {
@@ -139,7 +173,12 @@ export function firstAnswer(options: (() => Promise<string | null>)[], patience:
       const mine = next;
       running++;
       timer = setTimeout(start, patience);
-      option().then((answer) => {
+      const alive = () => {
+        if (mine !== next) return;
+        clearTimeout(timer);
+        timer = setTimeout(start, patience);
+      };
+      option(alive).then((answer) => {
         running--;
         if (answer) {
           clearTimeout(timer);

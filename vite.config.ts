@@ -7,7 +7,7 @@ export default defineConfig({
   // Inlined files would break the strict content security policy.
   build: { assetsInlineLimit: 0 },
   server: {
-    host: "localhost", port: 5173, strictPort: true,
+    host: "localhost", port: 5173, strictPort: true, watch: { ignored: ["**/.vercel/**", "**/dist/**"] },
     proxy: { "/api": { target: "http://127.0.0.1:4870", changeOrigin: false } },
   },
 });

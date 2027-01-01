@@ -4,7 +4,7 @@
  */
 import { all } from "../db.ts";
 import type { Scored } from "../mastery.ts";
-import { BFS_CODE, BUG_BROKEN, BUG_FIXED, TRACE_CODE } from "./code.ts";
+import { BFS_CODE, BUG_FIXED, TRACE_CODE } from "./code.ts";
 
 export type SampleTask = "map" | "quick" | "exam" | "grade" | "plan" | "lecture" | "chat" | "practice" | "explainGrade" | "recall" | "offline";
 type Ctx = Record<string, any>;
@@ -237,7 +237,7 @@ const PATHS_AUDIO = {
 
 const PRACTICE: Record<string, (topics: Scored[]) => object> = {
   trace: (ts) => ({ kind: "trace", reason: "You just saw this search run. Predicting it yourself is what makes it stick.", topic: number(ts, "Queue order"), trace: { title: "Breadth-first search from a", algorithm: { ...bfsRun, edges: ["ab", "ac", "bd", "ce", "de", "cf"].map((e) => ({ from: e[0], to: e[1], weight: null })) }, code: null } }),
-  bug: (ts) => ({ kind: "bug", reason: "One wrong word turns this search into a different one. Spotting it proves you know the difference.", topic: number(ts, "Queue order"), bug: { task: "This should visit nodes in breadth-first order. It runs without errors, but the order is wrong. Which line is to blame?", fixedCode: BUG_FIXED, buggyCode: BUG_BROKEN, explanation: "pop() takes the newest item, so the queue acts like a stack and the search goes deep first. popleft() takes the oldest item, which is what makes it breadth-first." } }),
+  bug: (ts) => ({ kind: "bug", reason: "One wrong word turns this search into a different one. Spotting it proves you know the difference.", topic: number(ts, "Queue order"), bug: { task: "This should visit nodes in breadth-first order. It runs without errors, but the order is wrong. Which line is to blame?", fixedCode: BUG_FIXED, line: "node = queue.popleft()", broken: [{ line: "node = queue.pop()", explanation: "pop() takes the newest item, so the queue acts like a stack and the search goes deep first. popleft() takes the oldest item, which is what makes it breadth-first." }] } }),
   blanks: (ts) => ({ kind: "blanks", reason: "These two sentences come up in almost every exam on graphs, so it pays to know them cold.", topic: number(ts, "Fewest edges"), blanks: { title: "Why BFS finds the fewest edges", isCode: false, text: "Breadth-first search uses a queue, so vertices leave in the order they arrived. Every vertex at distance k is finished before any vertex at distance k + 1. A vertex is marked as seen when it enters the queue. This means the first path to reach it has the fewest edges.", keyTerms: ["queue", "order", "distance", "seen", "enters", "first", "fewest"] } }),
   explain: (ts) => ({ kind: "explain", reason: "If you can teach it, you know it.", topic: number(ts, "Negative weights"), explain: { prompt: "A friend says Dijkstra's algorithm works on any weighted graph. Explain why that's wrong, and what they should use instead.", hints: ["What does it mean for a vertex to be finished?", "What could a negative edge do after that?"], rubric: ["Dijkstra makes the smallest open distance final and never revisits that vertex", "This assumes a longer path never costs less", "A negative edge can make a later path cheaper than the finished distance", "Bellman-Ford handles negative edges by relaxing every edge repeatedly"] } }),
 };

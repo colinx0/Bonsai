@@ -63,7 +63,7 @@ export const useProject = (id: string) =>
     queryFn: () => api<Project>("GET", `/projects/${id}`),
     refetchInterval: (q) => {
       const p = q.state.data;
-      return p && (p.mapStatus === "building" || p.sources.some((s) => s.status === "processing")) ? 1500 : false;
+      return p && (p.mapStatus === "building" || p.sources.some((s) => s.status === "processing")) ? 700 : false;
     },
   });
 
@@ -73,7 +73,7 @@ export const useActivity = (id: string, phase: Phase) =>
     queryFn: () => api<Activity | null>("GET", `/projects/${id}/journey/${phase}`),
     refetchInterval: (q) => {
       const a = q.state.data;
-      return a?.status === "generating" ? 1200 : a?.view?.kind === "lecture" && a.view.audio.status === "recording" ? 2000 : false;
+      return a?.status === "generating" ? 700 : a?.view?.kind === "lecture" && a.view.audio.status === "recording" ? 2000 : false;
     },
   });
 

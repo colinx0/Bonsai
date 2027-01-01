@@ -2,7 +2,7 @@ import { ArrowRight, Check, X } from "@phosphor-icons/react";
 import { animate, motion, useReducedMotion } from "motion/react";
 import { useEffect, useRef, type ReactNode } from "react";
 import type { Activity, ActivityResult, Phase, Project } from "../../shared/types.ts";
-import { Growing, Problem } from "../components/ui.tsx";
+import { Problem, Waiting } from "../components/ui.tsx";
 import { pastel } from "../lib/color.ts";
 import { api, useAct } from "../lib/api.ts";
 import { playScore } from "../lib/sound.ts";
@@ -32,9 +32,11 @@ export function Intro({ title, text, children, error }: { title: string; text: s
   );
 }
 
+const MAKING: Record<Phase, string> = { test: "Making your questions", learn: "Making your lesson", gaps: "Getting ready", practice: "Making your exercise" };
+
 /** Loading and failure look the same in every phase. */
 export function Gate({ activity, retry, children }: { activity: Activity; retry: ReactNode; children: ReactNode }) {
-  if (activity.status === "generating") return <Growing label={`${activity.stage || "Getting ready"}...`} />;
+  if (activity.status === "generating") return <Waiting progress={activity.progress} label={MAKING[activity.phase]} />;
   if (activity.status === "error") return <div className="max-w-2xl space-y-5 py-6"><Problem error={activity.error} />{retry}</div>;
   return children;
 }
